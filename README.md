@@ -12,6 +12,11 @@ This is an independent maintenance effort for the legacy Wii U codebase, not an 
 - [Changes and known issues](CHANGELOG.md)
 - [Releases](https://github.com/Blazer1009/Cinnamon-WiiU/releases)
 
+> [!IMPORTANT]
+> **Upstream repository status:** Project Sunshine Native has discontinued updates to `older-cinnamon`. Its maintainers direct users, new forks and upstream issue reports to [cinnamon-runner](https://github.com/Project-Sunshine-Native/cinnamon-runner). See the [current upstream README and migration notice](https://github.com/Project-Sunshine-Native/older-cinnamon/blob/main/README.md).
+>
+> Cinnamon-WiiU deliberately remains based on legacy v1.3 to maintain that specific Wii U release. This fork is independent and is not the official successor to Cinnamon.
+
 ## What's improved
 
 - VM memory ownership and performance improvements.
@@ -50,7 +55,9 @@ The v1.3 base uses the GNU General Public License version 3; see [LICENSE](LICEN
 
 ---
 
-## Original upstream README
+## Original upstream README (v1.3 — historical)
+
+The following is preserved from the [v1.3 source snapshot](https://github.com/Project-Sunshine-Native/older-cinnamon/blob/552d76528183b124f504988ab7c883b0d5dc4877/README.md) for historical context. Its platform status, build instructions and community links may be outdated; use the RC2 instructions above for this fork.
 
 <h1 align="center">Cinnamon</h1>
 
