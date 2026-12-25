@@ -121,12 +121,205 @@ static bool isValidAlarmIndex(int alarmIndex) {
     return alarmIndex >= 0 && GML_ALARM_COUNT > alarmIndex;
 }
 
-RValue VMBuiltins_getVariable(VMContext* ctx, const char* name, int32_t arrayIndex) {
+enum { BV_UNKNOWN = 0,
+    BV_WORKING_DIRECTORY,
+    BV_OS_TYPE,
+    BV_OS_WINDOWS,
+    BV_OS_LINUX,
+    BV_OS_PS4,
+    BV_OS_PSVITA,
+    BV_OS_3DS,
+    BV_OS_SWITCH_,
+    BV_IMAGE_SPEED,
+    BV_IMAGE_INDEX,
+    BV_IMAGE_XSCALE,
+    BV_IMAGE_YSCALE,
+    BV_IMAGE_ANGLE,
+    BV_IMAGE_ALPHA,
+    BV_IMAGE_BLEND,
+    BV_IMAGE_NUMBER,
+    BV_SPRITE_INDEX,
+    BV_SPRITE_WIDTH,
+    BV_SPRITE_HEIGHT,
+    BV_BBOX_LEFT,
+    BV_BBOX_RIGHT,
+    BV_BBOX_TOP,
+    BV_BBOX_BOTTOM,
+    BV_VISIBLE,
+    BV_DEPTH,
+    BV_X,
+    BV_Y,
+    BV_XPREVIOUS,
+    BV_YPREVIOUS,
+    BV_XSTART,
+    BV_YSTART,
+    BV_MASK_INDEX,
+    BV_ID,
+    BV_OBJECT_INDEX,
+    BV_PERSISTENT,
+    BV_SOLID,
+    BV_SPEED,
+    BV_DIRECTION,
+    BV_HSPEED,
+    BV_VSPEED,
+    BV_FRICTION,
+    BV_GRAVITY,
+    BV_GRAVITY_DIRECTION,
+    BV_ALARM,
+    BV_PATH_INDEX,
+    BV_PATH_POSITION,
+    BV_PATH_POSITIONPREVIOUS,
+    BV_PATH_SPEED,
+    BV_PATH_SCALE,
+    BV_PATH_ORIENTATION,
+    BV_PATH_ENDACTION,
+    BV_ROOM,
+    BV_ROOM_SPEED,
+    BV_ROOM_WIDTH,
+    BV_ROOM_HEIGHT,
+    BV_ROOM_PERSISTENT,
+    BV_VIEW_CURRENT,
+    BV_VIEW_XVIEW,
+    BV_VIEW_YVIEW,
+    BV_VIEW_WVIEW,
+    BV_VIEW_HVIEW,
+    BV_VIEW_VISIBLE,
+    BV_VIEW_ANGLE,
+    BV_VIEW_HBORDER,
+    BV_VIEW_VBORDER,
+    BV_VIEW_OBJECT,
+    BV_BACKGROUND_VISIBLE,
+    BV_BACKGROUND_INDEX,
+    BV_BACKGROUND_X,
+    BV_BACKGROUND_Y,
+    BV_BACKGROUND_HSPEED,
+    BV_BACKGROUND_VSPEED,
+    BV_BACKGROUND_WIDTH,
+    BV_BACKGROUND_HEIGHT,
+    BV_BACKGROUND_ALPHA,
+    BV_BACKGROUND_COLOR,
+    BV_BACKGROUND_COLOUR,
+    BV_CURRENT_TIME,
+    BV_ARGUMENT_COUNT,
+    BV_ARGUMENT,
+    BV_KEYBOARD_KEY,
+    BV_KEYBOARD_LASTKEY,
+    BV_APPLICATION_SURFACE,
+    BV_TRUE,
+    BV_FALSE,
+    BV_PI,
+    BV_UNDEFINED,
+    BV_PATH_ACTION_STOP,
+    BV_PATH_ACTION_RESTART,
+    BV_PATH_ACTION_CONTINUE,
+    BV_PATH_ACTION_REVERSE,
+    BV_ARGUMENT_BASE
+};
+
+// Resolve immutable variable names once per VM, not on every bytecode access.
+int32_t VMBuiltins_resolveVariable(const char* name) {
+    if (!name) return BV_UNKNOWN;
+    if (strcmp(name, "working_directory") == 0) return BV_WORKING_DIRECTORY;
+    if (strcmp(name, "os_type") == 0) return BV_OS_TYPE;
+    if (strcmp(name, "os_windows") == 0) return BV_OS_WINDOWS;
+    if (strcmp(name, "os_linux") == 0) return BV_OS_LINUX;
+    if (strcmp(name, "os_ps4") == 0) return BV_OS_PS4;
+    if (strcmp(name, "os_psvita") == 0) return BV_OS_PSVITA;
+    if (strcmp(name, "os_3ds") == 0) return BV_OS_3DS;
+    if (strcmp(name, "os_switch_") == 0) return BV_OS_SWITCH_;
+    if (strcmp(name, "image_speed") == 0) return BV_IMAGE_SPEED;
+    if (strcmp(name, "image_index") == 0) return BV_IMAGE_INDEX;
+    if (strcmp(name, "image_xscale") == 0) return BV_IMAGE_XSCALE;
+    if (strcmp(name, "image_yscale") == 0) return BV_IMAGE_YSCALE;
+    if (strcmp(name, "image_angle") == 0) return BV_IMAGE_ANGLE;
+    if (strcmp(name, "image_alpha") == 0) return BV_IMAGE_ALPHA;
+    if (strcmp(name, "image_blend") == 0) return BV_IMAGE_BLEND;
+    if (strcmp(name, "image_number") == 0) return BV_IMAGE_NUMBER;
+    if (strcmp(name, "sprite_index") == 0) return BV_SPRITE_INDEX;
+    if (strcmp(name, "sprite_width") == 0) return BV_SPRITE_WIDTH;
+    if (strcmp(name, "sprite_height") == 0) return BV_SPRITE_HEIGHT;
+    if (strcmp(name, "bbox_left") == 0) return BV_BBOX_LEFT;
+    if (strcmp(name, "bbox_right") == 0) return BV_BBOX_RIGHT;
+    if (strcmp(name, "bbox_top") == 0) return BV_BBOX_TOP;
+    if (strcmp(name, "bbox_bottom") == 0) return BV_BBOX_BOTTOM;
+    if (strcmp(name, "visible") == 0) return BV_VISIBLE;
+    if (strcmp(name, "depth") == 0) return BV_DEPTH;
+    if (strcmp(name, "x") == 0) return BV_X;
+    if (strcmp(name, "y") == 0) return BV_Y;
+    if (strcmp(name, "xprevious") == 0) return BV_XPREVIOUS;
+    if (strcmp(name, "yprevious") == 0) return BV_YPREVIOUS;
+    if (strcmp(name, "xstart") == 0) return BV_XSTART;
+    if (strcmp(name, "ystart") == 0) return BV_YSTART;
+    if (strcmp(name, "mask_index") == 0) return BV_MASK_INDEX;
+    if (strcmp(name, "id") == 0) return BV_ID;
+    if (strcmp(name, "object_index") == 0) return BV_OBJECT_INDEX;
+    if (strcmp(name, "persistent") == 0) return BV_PERSISTENT;
+    if (strcmp(name, "solid") == 0) return BV_SOLID;
+    if (strcmp(name, "speed") == 0) return BV_SPEED;
+    if (strcmp(name, "direction") == 0) return BV_DIRECTION;
+    if (strcmp(name, "hspeed") == 0) return BV_HSPEED;
+    if (strcmp(name, "vspeed") == 0) return BV_VSPEED;
+    if (strcmp(name, "friction") == 0) return BV_FRICTION;
+    if (strcmp(name, "gravity") == 0) return BV_GRAVITY;
+    if (strcmp(name, "gravity_direction") == 0) return BV_GRAVITY_DIRECTION;
+    if (strcmp(name, "alarm") == 0) return BV_ALARM;
+    if (strcmp(name, "path_index") == 0) return BV_PATH_INDEX;
+    if (strcmp(name, "path_position") == 0) return BV_PATH_POSITION;
+    if (strcmp(name, "path_positionprevious") == 0) return BV_PATH_POSITIONPREVIOUS;
+    if (strcmp(name, "path_speed") == 0) return BV_PATH_SPEED;
+    if (strcmp(name, "path_scale") == 0) return BV_PATH_SCALE;
+    if (strcmp(name, "path_orientation") == 0) return BV_PATH_ORIENTATION;
+    if (strcmp(name, "path_endaction") == 0) return BV_PATH_ENDACTION;
+    if (strcmp(name, "room") == 0) return BV_ROOM;
+    if (strcmp(name, "room_speed") == 0) return BV_ROOM_SPEED;
+    if (strcmp(name, "room_width") == 0) return BV_ROOM_WIDTH;
+    if (strcmp(name, "room_height") == 0) return BV_ROOM_HEIGHT;
+    if (strcmp(name, "room_persistent") == 0) return BV_ROOM_PERSISTENT;
+    if (strcmp(name, "view_current") == 0) return BV_VIEW_CURRENT;
+    if (strcmp(name, "view_xview") == 0) return BV_VIEW_XVIEW;
+    if (strcmp(name, "view_yview") == 0) return BV_VIEW_YVIEW;
+    if (strcmp(name, "view_wview") == 0) return BV_VIEW_WVIEW;
+    if (strcmp(name, "view_hview") == 0) return BV_VIEW_HVIEW;
+    if (strcmp(name, "view_visible") == 0) return BV_VIEW_VISIBLE;
+    if (strcmp(name, "view_angle") == 0) return BV_VIEW_ANGLE;
+    if (strcmp(name, "view_hborder") == 0) return BV_VIEW_HBORDER;
+    if (strcmp(name, "view_vborder") == 0) return BV_VIEW_VBORDER;
+    if (strcmp(name, "view_object") == 0) return BV_VIEW_OBJECT;
+    if (strcmp(name, "background_visible") == 0) return BV_BACKGROUND_VISIBLE;
+    if (strcmp(name, "background_index") == 0) return BV_BACKGROUND_INDEX;
+    if (strcmp(name, "background_x") == 0) return BV_BACKGROUND_X;
+    if (strcmp(name, "background_y") == 0) return BV_BACKGROUND_Y;
+    if (strcmp(name, "background_hspeed") == 0) return BV_BACKGROUND_HSPEED;
+    if (strcmp(name, "background_vspeed") == 0) return BV_BACKGROUND_VSPEED;
+    if (strcmp(name, "background_width") == 0) return BV_BACKGROUND_WIDTH;
+    if (strcmp(name, "background_height") == 0) return BV_BACKGROUND_HEIGHT;
+    if (strcmp(name, "background_alpha") == 0) return BV_BACKGROUND_ALPHA;
+    if (strcmp(name, "background_color") == 0) return BV_BACKGROUND_COLOR;
+    if (strcmp(name, "background_colour") == 0) return BV_BACKGROUND_COLOUR;
+    if (strcmp(name, "current_time") == 0) return BV_CURRENT_TIME;
+    if (strcmp(name, "argument_count") == 0) return BV_ARGUMENT_COUNT;
+    if (strcmp(name, "argument") == 0) return BV_ARGUMENT;
+    if (strcmp(name, "keyboard_key") == 0) return BV_KEYBOARD_KEY;
+    if (strcmp(name, "keyboard_lastkey") == 0) return BV_KEYBOARD_LASTKEY;
+    if (strcmp(name, "application_surface") == 0) return BV_APPLICATION_SURFACE;
+    if (strcmp(name, "true") == 0) return BV_TRUE;
+    if (strcmp(name, "false") == 0) return BV_FALSE;
+    if (strcmp(name, "pi") == 0) return BV_PI;
+    if (strcmp(name, "undefined") == 0) return BV_UNDEFINED;
+    if (strcmp(name, "path_action_stop") == 0) return BV_PATH_ACTION_STOP;
+    if (strcmp(name, "path_action_restart") == 0) return BV_PATH_ACTION_RESTART;
+    if (strcmp(name, "path_action_continue") == 0) return BV_PATH_ACTION_CONTINUE;
+    if (strcmp(name, "path_action_reverse") == 0) return BV_PATH_ACTION_REVERSE;
+    int arg = extractArgumentNumber(name);
+    return arg >= 0 ? BV_ARGUMENT_BASE + arg : BV_UNKNOWN;
+}
+
+RValue VMBuiltins_getVariableResolved(VMContext* ctx, const char* name, int32_t id, int32_t arrayIndex) {
     Instance* inst = (Instance*) ctx->currentInstance;
     Runner* runner = (Runner*) ctx->runner;
 
     // File system
-    if (strcmp(name, "working_directory") == 0) {
+    if (id == BV_WORKING_DIRECTORY) {
         FileSystem* fs = runner->fileSystem;
         char* path = fs->vtable->resolvePath(fs, "");
         return RValue_makeOwnedString(path);
@@ -134,77 +327,77 @@ RValue VMBuiltins_getVariable(VMContext* ctx, const char* name, int32_t arrayInd
 
     // OS constants
     // os_linux, best to leave at that for compatibility
-    if (strcmp(name, "os_type") == 0) return RValue_makeReal(4.0);
-    if (strcmp(name, "os_windows") == 0) return RValue_makeReal(0.0);
-    if (strcmp(name, "os_linux") == 0) return RValue_makeReal(4.0);
-    if (strcmp(name, "os_ps4") == 0) return RValue_makeReal(6.0);
-    if (strcmp(name, "os_psvita") == 0) return RValue_makeReal(12.0);
-    if (strcmp(name, "os_3ds") == 0) return RValue_makeReal(14.0);
-    if (strcmp(name, "os_switch_") == 0) return RValue_makeReal(19.0);
+    if (id == BV_OS_TYPE) return RValue_makeReal(4.0);
+    if (id == BV_OS_WINDOWS) return RValue_makeReal(0.0);
+    if (id == BV_OS_LINUX) return RValue_makeReal(4.0);
+    if (id == BV_OS_PS4) return RValue_makeReal(6.0);
+    if (id == BV_OS_PSVITA) return RValue_makeReal(12.0);
+    if (id == BV_OS_3DS) return RValue_makeReal(14.0);
+    if (id == BV_OS_SWITCH_) return RValue_makeReal(19.0);
 
     // Per-instance properties
     if (inst != nullptr) {
-        if (strcmp(name, "image_speed") == 0) return RValue_makeReal(inst->imageSpeed);
-        if (strcmp(name, "image_index") == 0) return RValue_makeReal(inst->imageIndex);
-        if (strcmp(name, "image_xscale") == 0) return RValue_makeReal(inst->imageXscale);
-        if (strcmp(name, "image_yscale") == 0) return RValue_makeReal(inst->imageYscale);
-        if (strcmp(name, "image_angle") == 0) return RValue_makeReal(inst->imageAngle);
-        if (strcmp(name, "image_alpha") == 0) return RValue_makeReal(inst->imageAlpha);
-        if (strcmp(name, "image_blend") == 0) return RValue_makeReal((double) inst->imageBlend);
-        if (strcmp(name, "image_number") == 0) {
+        if (id == BV_IMAGE_SPEED) return RValue_makeReal(inst->imageSpeed);
+        if (id == BV_IMAGE_INDEX) return RValue_makeReal(inst->imageIndex);
+        if (id == BV_IMAGE_XSCALE) return RValue_makeReal(inst->imageXscale);
+        if (id == BV_IMAGE_YSCALE) return RValue_makeReal(inst->imageYscale);
+        if (id == BV_IMAGE_ANGLE) return RValue_makeReal(inst->imageAngle);
+        if (id == BV_IMAGE_ALPHA) return RValue_makeReal(inst->imageAlpha);
+        if (id == BV_IMAGE_BLEND) return RValue_makeReal((double) inst->imageBlend);
+        if (id == BV_IMAGE_NUMBER) {
             if (inst->spriteIndex >= 0) {
                 Sprite* sprite = &ctx->runner->dataWin->sprt.sprites[inst->spriteIndex];
                 return RValue_makeReal((double) sprite->textureCount);
             }
             return RValue_makeReal(0.0);
         }
-        if (strcmp(name, "sprite_index") == 0) return RValue_makeReal((double) inst->spriteIndex);
-        if (strcmp(name, "sprite_width") == 0) {
+        if (id == BV_SPRITE_INDEX) return RValue_makeReal((double) inst->spriteIndex);
+        if (id == BV_SPRITE_WIDTH) {
             if (inst->spriteIndex >= 0 && runner != nullptr && runner->dataWin->sprt.count > (uint32_t) inst->spriteIndex) {
                 return RValue_makeReal((double) runner->dataWin->sprt.sprites[inst->spriteIndex].width * inst->imageXscale);
             }
             return RValue_makeReal(0.0);
         }
-        if (strcmp(name, "sprite_height") == 0) {
+        if (id == BV_SPRITE_HEIGHT) {
             if (inst->spriteIndex >= 0 && runner != nullptr && runner->dataWin->sprt.count > (uint32_t) inst->spriteIndex) {
                 return RValue_makeReal((double) runner->dataWin->sprt.sprites[inst->spriteIndex].height * inst->imageYscale);
             }
             return RValue_makeReal(0.0);
         }
-        if (strcmp(name, "bbox_left") == 0 || strcmp(name, "bbox_right") == 0 || strcmp(name, "bbox_top") == 0 || strcmp(name, "bbox_bottom") == 0) {
+        if (id == BV_BBOX_LEFT || id == BV_BBOX_RIGHT || id == BV_BBOX_TOP || id == BV_BBOX_BOTTOM) {
             if (runner != nullptr) {
                 InstanceBBox bbox = Collision_computeBBox(runner->dataWin, inst);
                 if (bbox.valid) {
-                    if (strcmp(name, "bbox_left") == 0) return RValue_makeReal(bbox.left);
-                    if (strcmp(name, "bbox_right") == 0) return RValue_makeReal(bbox.right);
-                    if (strcmp(name, "bbox_top") == 0) return RValue_makeReal(bbox.top);
+                    if (id == BV_BBOX_LEFT) return RValue_makeReal(bbox.left);
+                    if (id == BV_BBOX_RIGHT) return RValue_makeReal(bbox.right);
+                    if (id == BV_BBOX_TOP) return RValue_makeReal(bbox.top);
                     return RValue_makeReal(bbox.bottom);
                 }
             }
-            if (strcmp(name, "bbox_left") == 0 || strcmp(name, "bbox_right") == 0) return RValue_makeReal(inst->x);
+            if (id == BV_BBOX_LEFT || id == BV_BBOX_RIGHT) return RValue_makeReal(inst->x);
             return RValue_makeReal(inst->y);
         }
-        if (strcmp(name, "visible") == 0) return RValue_makeBool(inst->visible);
-        if (strcmp(name, "depth") == 0) return RValue_makeReal((double) inst->depth);
-        if (strcmp(name, "x") == 0) return RValue_makeReal(inst->x);
-        if (strcmp(name, "y") == 0) return RValue_makeReal(inst->y);
-        if (strcmp(name, "xprevious") == 0) return RValue_makeReal(inst->xprevious);
-        if (strcmp(name, "yprevious") == 0) return RValue_makeReal(inst->yprevious);
-        if (strcmp(name, "xstart") == 0) return RValue_makeReal(inst->xstart);
-        if (strcmp(name, "ystart") == 0) return RValue_makeReal(inst->ystart);
-        if (strcmp(name, "mask_index") == 0) return RValue_makeReal((double) inst->maskIndex);
-        if (strcmp(name, "id") == 0) return RValue_makeReal((double) inst->instanceId);
-        if (strcmp(name, "object_index") == 0) return RValue_makeReal((double) inst->objectIndex);
-        if (strcmp(name, "persistent") == 0) return RValue_makeBool(inst->persistent);
-        if (strcmp(name, "solid") == 0) return RValue_makeBool(inst->solid);
-        if (strcmp(name, "speed") == 0) return RValue_makeReal(inst->speed);
-        if (strcmp(name, "direction") == 0) return RValue_makeReal(inst->direction);
-        if (strcmp(name, "hspeed") == 0) return RValue_makeReal(inst->hspeed);
-        if (strcmp(name, "vspeed") == 0) return RValue_makeReal(inst->vspeed);
-        if (strcmp(name, "friction") == 0) return RValue_makeReal(inst->friction);
-        if (strcmp(name, "gravity") == 0) return RValue_makeReal(inst->gravity);
-        if (strcmp(name, "gravity_direction") == 0) return RValue_makeReal(inst->gravityDirection);
-        if (strcmp(name, "alarm") == 0) {
+        if (id == BV_VISIBLE) return RValue_makeBool(inst->visible);
+        if (id == BV_DEPTH) return RValue_makeReal((double) inst->depth);
+        if (id == BV_X) return RValue_makeReal(inst->x);
+        if (id == BV_Y) return RValue_makeReal(inst->y);
+        if (id == BV_XPREVIOUS) return RValue_makeReal(inst->xprevious);
+        if (id == BV_YPREVIOUS) return RValue_makeReal(inst->yprevious);
+        if (id == BV_XSTART) return RValue_makeReal(inst->xstart);
+        if (id == BV_YSTART) return RValue_makeReal(inst->ystart);
+        if (id == BV_MASK_INDEX) return RValue_makeReal((double) inst->maskIndex);
+        if (id == BV_ID) return RValue_makeReal((double) inst->instanceId);
+        if (id == BV_OBJECT_INDEX) return RValue_makeReal((double) inst->objectIndex);
+        if (id == BV_PERSISTENT) return RValue_makeBool(inst->persistent);
+        if (id == BV_SOLID) return RValue_makeBool(inst->solid);
+        if (id == BV_SPEED) return RValue_makeReal(inst->speed);
+        if (id == BV_DIRECTION) return RValue_makeReal(inst->direction);
+        if (id == BV_HSPEED) return RValue_makeReal(inst->hspeed);
+        if (id == BV_VSPEED) return RValue_makeReal(inst->vspeed);
+        if (id == BV_FRICTION) return RValue_makeReal(inst->friction);
+        if (id == BV_GRAVITY) return RValue_makeReal(inst->gravity);
+        if (id == BV_GRAVITY_DIRECTION) return RValue_makeReal(inst->gravityDirection);
+        if (id == BV_ALARM) {
             if (isValidAlarmIndex(arrayIndex)) {
                 return RValue_makeReal((double) inst->alarm[arrayIndex]);
             }
@@ -212,72 +405,72 @@ RValue VMBuiltins_getVariable(VMContext* ctx, const char* name, int32_t arrayInd
         }
 
         // Path instance variables
-        if (strcmp(name, "path_index") == 0) return RValue_makeReal((double) inst->pathIndex);
-        if (strcmp(name, "path_position") == 0) return RValue_makeReal(inst->pathPosition);
-        if (strcmp(name, "path_positionprevious") == 0) return RValue_makeReal(inst->pathPositionPrevious);
-        if (strcmp(name, "path_speed") == 0) return RValue_makeReal(inst->pathSpeed);
-        if (strcmp(name, "path_scale") == 0) return RValue_makeReal(inst->pathScale);
-        if (strcmp(name, "path_orientation") == 0) return RValue_makeReal(inst->pathOrientation);
-        if (strcmp(name, "path_endaction") == 0) return RValue_makeReal((double) inst->pathEndAction);
+        if (id == BV_PATH_INDEX) return RValue_makeReal((double) inst->pathIndex);
+        if (id == BV_PATH_POSITION) return RValue_makeReal(inst->pathPosition);
+        if (id == BV_PATH_POSITIONPREVIOUS) return RValue_makeReal(inst->pathPositionPrevious);
+        if (id == BV_PATH_SPEED) return RValue_makeReal(inst->pathSpeed);
+        if (id == BV_PATH_SCALE) return RValue_makeReal(inst->pathScale);
+        if (id == BV_PATH_ORIENTATION) return RValue_makeReal(inst->pathOrientation);
+        if (id == BV_PATH_ENDACTION) return RValue_makeReal((double) inst->pathEndAction);
     }
 
     // Room properties
     if (runner != nullptr) {
-        if (strcmp(name, "room") == 0) return RValue_makeReal((double) runner->currentRoomIndex);
-        if (strcmp(name, "room_speed") == 0) return RValue_makeReal((double) runner->currentRoom->speed);
-        if (strcmp(name, "room_width") == 0) return RValue_makeReal((double) runner->currentRoom->width);
-        if (strcmp(name, "room_height") == 0) return RValue_makeReal((double) runner->currentRoom->height);
-        if (strcmp(name, "room_persistent") == 0) return RValue_makeBool(runner->currentRoom->persistent);
-        if (strcmp(name, "view_current") == 0) return RValue_makeReal((double) runner->viewCurrent);
-        if (strcmp(name, "view_xview") == 0) {
+        if (id == BV_ROOM) return RValue_makeReal((double) runner->currentRoomIndex);
+        if (id == BV_ROOM_SPEED) return RValue_makeReal((double) runner->currentRoom->speed);
+        if (id == BV_ROOM_WIDTH) return RValue_makeReal((double) runner->currentRoom->width);
+        if (id == BV_ROOM_HEIGHT) return RValue_makeReal((double) runner->currentRoom->height);
+        if (id == BV_ROOM_PERSISTENT) return RValue_makeBool(runner->currentRoom->persistent);
+        if (id == BV_VIEW_CURRENT) return RValue_makeReal((double) runner->viewCurrent);
+        if (id == BV_VIEW_XVIEW) {
             if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
                 return RValue_makeReal((double) runner->currentRoom->views[arrayIndex].viewX);
             }
             return RValue_makeReal(0.0);
         }
-        if (strcmp(name, "view_yview") == 0) {
+        if (id == BV_VIEW_YVIEW) {
             if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
                 return RValue_makeReal((double) runner->currentRoom->views[arrayIndex].viewY);
             }
             return RValue_makeReal(0.0);
         }
-        if (strcmp(name, "view_wview") == 0) {
+        if (id == BV_VIEW_WVIEW) {
             if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
                 return RValue_makeReal((double) runner->currentRoom->views[arrayIndex].viewWidth);
             }
             return RValue_makeReal(0.0);
         }
-        if (strcmp(name, "view_hview") == 0) {
+        if (id == BV_VIEW_HVIEW) {
             if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
                 return RValue_makeReal((double) runner->currentRoom->views[arrayIndex].viewHeight);
             }
             return RValue_makeReal(0.0);
         }
-        if (strcmp(name, "view_visible") == 0) {
+        if (id == BV_VIEW_VISIBLE) {
             if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
                 return RValue_makeBool(runner->currentRoom->views[arrayIndex].enabled);
             }
             return RValue_makeBool(false);
         }
-        if (strcmp(name, "view_angle") == 0) {
+        if (id == BV_VIEW_ANGLE) {
             if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
                 return RValue_makeReal((double) runner->viewAngles[arrayIndex]);
             }
             return RValue_makeReal(0.0);
         }
-        if (strcmp(name, "view_hborder") == 0) {
+        if (id == BV_VIEW_HBORDER) {
             if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
                 return RValue_makeReal((double) runner->currentRoom->views[arrayIndex].borderX);
             }
             return RValue_makeReal(0.0);
         }
-        if (strcmp(name, "view_vborder") == 0) {
+        if (id == BV_VIEW_VBORDER) {
             if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
                 return RValue_makeReal((double) runner->currentRoom->views[arrayIndex].borderY);
             }
             return RValue_makeReal(0.0);
         }
-        if (strcmp(name, "view_object") == 0) {
+        if (id == BV_VIEW_OBJECT) {
             if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
                 return RValue_makeReal((double) runner->currentRoom->views[arrayIndex].objectId);
             }
@@ -285,55 +478,55 @@ RValue VMBuiltins_getVariable(VMContext* ctx, const char* name, int32_t arrayInd
         }
 
         // Background properties
-        if (strcmp(name, "background_visible") == 0) {
+        if (id == BV_BACKGROUND_VISIBLE) {
             if (arrayIndex >= 0 && MAX_BACKGROUNDS > arrayIndex) return RValue_makeBool(runner->backgrounds[arrayIndex].visible);
             return RValue_makeBool(false);
         }
-        if (strcmp(name, "background_index") == 0) {
+        if (id == BV_BACKGROUND_INDEX) {
             if (arrayIndex >= 0 && MAX_BACKGROUNDS > arrayIndex) return RValue_makeReal((double) runner->backgrounds[arrayIndex].backgroundIndex);
             return RValue_makeReal(-1.0);
         }
-        if (strcmp(name, "background_x") == 0) {
+        if (id == BV_BACKGROUND_X) {
             if (arrayIndex >= 0 && MAX_BACKGROUNDS > arrayIndex) return RValue_makeReal((double) runner->backgrounds[arrayIndex].x);
             return RValue_makeReal(0.0);
         }
-        if (strcmp(name, "background_y") == 0) {
+        if (id == BV_BACKGROUND_Y) {
             if (arrayIndex >= 0 && MAX_BACKGROUNDS > arrayIndex) return RValue_makeReal((double) runner->backgrounds[arrayIndex].y);
             return RValue_makeReal(0.0);
         }
-        if (strcmp(name, "background_hspeed") == 0) {
+        if (id == BV_BACKGROUND_HSPEED) {
             if (arrayIndex >= 0 && MAX_BACKGROUNDS > arrayIndex) return RValue_makeReal((double) runner->backgrounds[arrayIndex].speedX);
             return RValue_makeReal(0.0);
         }
-        if (strcmp(name, "background_vspeed") == 0) {
+        if (id == BV_BACKGROUND_VSPEED) {
             if (arrayIndex >= 0 && MAX_BACKGROUNDS > arrayIndex) return RValue_makeReal((double) runner->backgrounds[arrayIndex].speedY);
             return RValue_makeReal(0.0);
         }
-        if (strcmp(name, "background_width") == 0) {
+        if (id == BV_BACKGROUND_WIDTH) {
             if (arrayIndex >= 0 && MAX_BACKGROUNDS > arrayIndex) {
                 int32_t tpagIndex = Renderer_resolveBackgroundTPAGIndex(runner->dataWin, runner->backgrounds[arrayIndex].backgroundIndex);
                 if (tpagIndex >= 0) return RValue_makeReal((double) runner->dataWin->tpag.items[tpagIndex].boundingWidth);
             }
             return RValue_makeReal(0.0);
         }
-        if (strcmp(name, "background_height") == 0) {
+        if (id == BV_BACKGROUND_HEIGHT) {
             if (arrayIndex >= 0 && MAX_BACKGROUNDS > arrayIndex) {
                 int32_t tpagIndex = Renderer_resolveBackgroundTPAGIndex(runner->dataWin, runner->backgrounds[arrayIndex].backgroundIndex);
                 if (tpagIndex >= 0) return RValue_makeReal((double) runner->dataWin->tpag.items[tpagIndex].boundingHeight);
             }
             return RValue_makeReal(0.0);
         }
-        if (strcmp(name, "background_alpha") == 0) {
+        if (id == BV_BACKGROUND_ALPHA) {
             if (arrayIndex >= 0 && MAX_BACKGROUNDS > arrayIndex) return RValue_makeReal((double) runner->backgrounds[arrayIndex].alpha);
             return RValue_makeReal(1.0);
         }
-        if (strcmp(name, "background_color") == 0 || strcmp(name, "background_colour") == 0) {
+        if (id == BV_BACKGROUND_COLOR || id == BV_BACKGROUND_COLOUR) {
             return RValue_makeReal((double) runner->backgroundColor);
         }
     }
 
     // Timing
-    if (strcmp(name, "current_time") == 0) {
+    if (id == BV_CURRENT_TIME) {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         double ms = (double) ts.tv_sec * 1000.0 + (double) ts.tv_nsec / 1000000.0;
@@ -341,10 +534,10 @@ RValue VMBuiltins_getVariable(VMContext* ctx, const char* name, int32_t arrayInd
     }
 
     // argument_count
-    if (strcmp(name, "argument_count") == 0) return RValue_makeReal((double) ctx->scriptArgCount);
+    if (id == BV_ARGUMENT_COUNT) return RValue_makeReal((double) ctx->scriptArgCount);
 
     // argument[N] - array-style access to script arguments
-    if (strcmp(name, "argument") == 0) {
+    if (id == BV_ARGUMENT) {
         if (ctx->scriptArgs != nullptr && ctx->scriptArgCount > arrayIndex && arrayIndex >= 0) {
             RValue val = ctx->scriptArgs[arrayIndex];
             val.ownsString = false;
@@ -354,7 +547,8 @@ RValue VMBuiltins_getVariable(VMContext* ctx, const char* name, int32_t arrayInd
     }
 
     // Argument variables (argument0..argument15 are built-in in GMS bytecode, stored in scriptArgs)
-    const int argNumber = extractArgumentNumber(name);
+    const int argNumber = id >= BV_ARGUMENT_BASE && id < BV_ARGUMENT_BASE + 16
+        ? id - BV_ARGUMENT_BASE : -1;
     if (argNumber != -1) {
         if (ctx->scriptArgs != nullptr && ctx->scriptArgCount > argNumber) {
             RValue val = ctx->scriptArgs[argNumber];
@@ -367,71 +561,80 @@ RValue VMBuiltins_getVariable(VMContext* ctx, const char* name, int32_t arrayInd
     // Keyboard variables
     if (runner != nullptr) {
 #ifdef __WIIU__
-        if (strcmp(name, "keyboard_key") == 0) return RValue_makeReal((double) runner->keyboard->currentKey);
+        if (id == BV_KEYBOARD_KEY) return RValue_makeReal((double) runner->keyboard->currentKey);
 #else
-        if (strcmp(name, "keyboard_key") == 0) return RValue_makeReal((double) runner->keyboard->lastKey);
+        if (id == BV_KEYBOARD_KEY) return RValue_makeReal((double) runner->keyboard->lastKey);
 #endif
-        if (strcmp(name, "keyboard_lastkey") == 0) return RValue_makeReal((double) runner->keyboard->lastKey);
+        if (id == BV_KEYBOARD_LASTKEY) return RValue_makeReal((double) runner->keyboard->lastKey);
     }
 
     // Surfaces
-    if (strcmp(name, "application_surface") == 0) return RValue_makeReal(-1.0); // sentinel ID for the application surface
+    if (id == BV_APPLICATION_SURFACE) return RValue_makeReal(-1.0); // sentinel ID for the application surface
 
     // Constants that GMS defines
-    if (strcmp(name, "true") == 0) return RValue_makeBool(true);
-    if (strcmp(name, "false") == 0) return RValue_makeBool(false);
-    if (strcmp(name, "pi") == 0) return RValue_makeReal(3.14159265358979323846);
-    if (strcmp(name, "undefined") == 0) return RValue_makeUndefined();
+    if (id == BV_TRUE) return RValue_makeBool(true);
+    if (id == BV_FALSE) return RValue_makeBool(false);
+    if (id == BV_PI) return RValue_makeReal(3.14159265358979323846);
+    if (id == BV_UNDEFINED) return RValue_makeUndefined();
 
     // Path action constants
-    if (strcmp(name, "path_action_stop") == 0) return RValue_makeReal(0.0);
-    if (strcmp(name, "path_action_restart") == 0) return RValue_makeReal(1.0);
-    if (strcmp(name, "path_action_continue") == 0) return RValue_makeReal(2.0);
-    if (strcmp(name, "path_action_reverse") == 0) return RValue_makeReal(3.0);
+    if (id == BV_PATH_ACTION_STOP) return RValue_makeReal(0.0);
+    if (id == BV_PATH_ACTION_RESTART) return RValue_makeReal(1.0);
+    if (id == BV_PATH_ACTION_CONTINUE) return RValue_makeReal(2.0);
+    if (id == BV_PATH_ACTION_REVERSE) return RValue_makeReal(3.0);
 
     fprintf(stderr, "VM: Unhandled built-in variable read '%s' (arrayIndex=%d)\n", name, arrayIndex);
     return RValue_makeReal(0.0);
 }
 
-void VMBuiltins_setVariable(VMContext* ctx, const char* name, RValue val, int32_t arrayIndex) {
+// val is borrowed. Copy before freeing: it may point into this slot (argument0 = argument0).
+static void setScriptArg(RValue* slot, RValue val) {
+    if (val.type == RVALUE_STRING && val.string != nullptr) {
+        val = RValue_makeOwnedString(safeStrdup(val.string));
+    }
+    RValue_free(slot);
+    *slot = val;
+}
+
+void VMBuiltins_setVariableResolved(VMContext* ctx, const char* name, int32_t id, RValue val, int32_t arrayIndex) {
     Instance* inst = (Instance*) ctx->currentInstance;
     Runner* runner = (Runner*) requireNotNullMessage(ctx->runner, "VM: setVariable called but no runner!");
 
     // Per-instance properties
     if (inst != nullptr) {
-        if (strcmp(name, "image_speed") == 0) { inst->imageSpeed = RValue_toReal(val); return; }
-        if (strcmp(name, "image_index") == 0) { inst->imageIndex = RValue_toReal(val); return; }
-        if (strcmp(name, "image_xscale") == 0) { inst->imageXscale = RValue_toReal(val); return; }
-        if (strcmp(name, "image_yscale") == 0) { inst->imageYscale = RValue_toReal(val); return; }
-        if (strcmp(name, "image_angle") == 0) { inst->imageAngle = RValue_toReal(val); return; }
-        if (strcmp(name, "image_alpha") == 0) { inst->imageAlpha = RValue_toReal(val); return; }
-        if (strcmp(name, "image_blend") == 0) { inst->imageBlend = (uint32_t) RValue_toReal(val); return; }
-        if (strcmp(name, "sprite_index") == 0) { inst->spriteIndex = RValue_toInt32(val); return; }
-        if (strcmp(name, "visible") == 0) { inst->visible = RValue_toBool(val); return; }
-        if (strcmp(name, "depth") == 0) { inst->depth = RValue_toInt32(val); return; }
-        if (strcmp(name, "x") == 0) { inst->x = RValue_toReal(val); return; }
-        if (strcmp(name, "y") == 0) { inst->y = RValue_toReal(val); return; }
-        if (strcmp(name, "persistent") == 0) { inst->persistent = RValue_toBool(val); return; }
-        if (strcmp(name, "solid") == 0) { inst->solid = RValue_toBool(val); return; }
-        if (strcmp(name, "xprevious") == 0) { inst->xprevious = RValue_toReal(val); return; }
-        if (strcmp(name, "yprevious") == 0) { inst->yprevious = RValue_toReal(val); return; }
-        if (strcmp(name, "xstart") == 0) { inst->xstart = RValue_toReal(val); return; }
-        if (strcmp(name, "ystart") == 0) { inst->ystart = RValue_toReal(val); return; }
-        if (strcmp(name, "mask_index") == 0) { inst->maskIndex = RValue_toInt32(val); return; }
-        if (strcmp(name, "speed") == 0) { inst->speed = RValue_toReal(val); Instance_computeComponentsFromSpeed(inst); return; }
-        if (strcmp(name, "direction") == 0) {
+        if (id == BV_IMAGE_SPEED) { inst->imageSpeed = RValue_toReal(val); return; }
+        if (id == BV_IMAGE_INDEX) { inst->imageIndex = RValue_toReal(val); return; }
+        if (id == BV_IMAGE_XSCALE) { inst->imageXscale = RValue_toReal(val); return; }
+        if (id == BV_IMAGE_YSCALE) { inst->imageYscale = RValue_toReal(val); return; }
+        if (id == BV_IMAGE_ANGLE) { inst->imageAngle = RValue_toReal(val); return; }
+        if (id == BV_IMAGE_ALPHA) { inst->imageAlpha = RValue_toReal(val); return; }
+        if (id == BV_IMAGE_BLEND) { inst->imageBlend = (uint32_t) RValue_toReal(val); return; }
+        if (id == BV_SPRITE_INDEX) { inst->spriteIndex = RValue_toInt32(val); return; }
+        if (id == BV_VISIBLE) { inst->visible = RValue_toBool(val); return; }
+        if (id == BV_DEPTH) { inst->depth = RValue_toInt32(val); return; }
+        if (id == BV_X) { inst->x = RValue_toReal(val); return; }
+        if (id == BV_Y) { inst->y = RValue_toReal(val); return; }
+        if (id == BV_PERSISTENT) { inst->persistent = RValue_toBool(val); return; }
+        if (id == BV_SOLID) { inst->solid = RValue_toBool(val); return; }
+        if (id == BV_XPREVIOUS) { inst->xprevious = RValue_toReal(val); return; }
+        if (id == BV_YPREVIOUS) { inst->yprevious = RValue_toReal(val); return; }
+        if (id == BV_XSTART) { inst->xstart = RValue_toReal(val); return; }
+        if (id == BV_YSTART) { inst->ystart = RValue_toReal(val); return; }
+        if (id == BV_MASK_INDEX) { inst->maskIndex = RValue_toInt32(val); return; }
+        if (id == BV_SPEED) { inst->speed = RValue_toReal(val); Instance_computeComponentsFromSpeed(inst); return; }
+        if (id == BV_DIRECTION) {
             double d = fmod(RValue_toReal(val), 360.0);
             if (d < 0.0) d += 360.0;
             inst->direction = d;
             Instance_computeComponentsFromSpeed(inst);
             return;
         }
-        if (strcmp(name, "hspeed") == 0) { inst->hspeed = RValue_toReal(val); Instance_computeSpeedFromComponents(inst); return; }
-        if (strcmp(name, "vspeed") == 0) { inst->vspeed = RValue_toReal(val); Instance_computeSpeedFromComponents(inst); return; }
-        if (strcmp(name, "friction") == 0) { inst->friction = RValue_toReal(val); return; }
-        if (strcmp(name, "gravity") == 0) { inst->gravity = RValue_toReal(val); return; }
-        if (strcmp(name, "gravity_direction") == 0) { inst->gravityDirection = RValue_toReal(val); return; }
-        if (strcmp(name, "alarm") == 0) {
+        if (id == BV_HSPEED) { inst->hspeed = RValue_toReal(val); Instance_computeSpeedFromComponents(inst); return; }
+        if (id == BV_VSPEED) { inst->vspeed = RValue_toReal(val); Instance_computeSpeedFromComponents(inst); return; }
+        if (id == BV_FRICTION) { inst->friction = RValue_toReal(val); return; }
+        if (id == BV_GRAVITY) { inst->gravity = RValue_toReal(val); return; }
+        if (id == BV_GRAVITY_DIRECTION) { inst->gravityDirection = RValue_toReal(val); return; }
+        if (id == BV_ALARM) {
             if (isValidAlarmIndex(arrayIndex)) {
                 int32_t newValue = RValue_toInt32(val);
                 if (shgeti(ctx->alarmsToBeTraced, "*") != -1 || shgeti(ctx->alarmsToBeTraced, runner->dataWin->objt.objects[inst->objectIndex].name) != -1) {
@@ -443,15 +646,15 @@ void VMBuiltins_setVariable(VMContext* ctx, const char* name, RValue val, int32_
         }
 
         // Path instance variables (writable)
-        if (strcmp(name, "path_position") == 0) { inst->pathPosition = RValue_toReal(val); return; }
-        if (strcmp(name, "path_speed") == 0) { inst->pathSpeed = RValue_toReal(val); return; }
-        if (strcmp(name, "path_scale") == 0) { inst->pathScale = RValue_toReal(val); return; }
-        if (strcmp(name, "path_orientation") == 0) { inst->pathOrientation = RValue_toReal(val); return; }
-        if (strcmp(name, "path_endaction") == 0) { inst->pathEndAction = RValue_toInt32(val); return; }
+        if (id == BV_PATH_POSITION) { inst->pathPosition = RValue_toReal(val); return; }
+        if (id == BV_PATH_SPEED) { inst->pathSpeed = RValue_toReal(val); return; }
+        if (id == BV_PATH_SCALE) { inst->pathScale = RValue_toReal(val); return; }
+        if (id == BV_PATH_ORIENTATION) { inst->pathOrientation = RValue_toReal(val); return; }
+        if (id == BV_PATH_ENDACTION) { inst->pathEndAction = RValue_toInt32(val); return; }
     }
 
     // Keyboard variables
-    if (strcmp(name, "keyboard_key") == 0) {
+    if (id == BV_KEYBOARD_KEY) {
 #ifdef __WIIU__
         runner->keyboard->currentKey = RValue_toInt32(val);
 #else
@@ -459,61 +662,61 @@ void VMBuiltins_setVariable(VMContext* ctx, const char* name, RValue val, int32_
 #endif
         return;
     }
-    if (strcmp(name, "keyboard_lastkey") == 0) {
+    if (id == BV_KEYBOARD_LASTKEY) {
         runner->keyboard->lastKey = RValue_toInt32(val);
         return;
     }
 
     // View properties
-    if (strcmp(name, "view_xview") == 0) {
+    if (id == BV_VIEW_XVIEW) {
         if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
             runner->currentRoom->views[arrayIndex].viewX = RValue_toInt32(val);
         }
         return;
     }
-    if (strcmp(name, "view_yview") == 0) {
+    if (id == BV_VIEW_YVIEW) {
         if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
             runner->currentRoom->views[arrayIndex].viewY = RValue_toInt32(val);
         }
         return;
     }
-    if (strcmp(name, "view_wview") == 0) {
+    if (id == BV_VIEW_WVIEW) {
         if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
             runner->currentRoom->views[arrayIndex].viewWidth = RValue_toInt32(val);
         }
         return;
     }
-    if (strcmp(name, "view_hview") == 0) {
+    if (id == BV_VIEW_HVIEW) {
         if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
             runner->currentRoom->views[arrayIndex].viewHeight = RValue_toInt32(val);
         }
         return;
     }
-    if (strcmp(name, "view_visible") == 0) {
+    if (id == BV_VIEW_VISIBLE) {
         if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
             runner->currentRoom->views[arrayIndex].enabled = RValue_toBool(val);
         }
         return;
     }
-    if (strcmp(name, "view_angle") == 0) {
+    if (id == BV_VIEW_ANGLE) {
         if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
             runner->viewAngles[arrayIndex] = (float) RValue_toReal(val);
         }
         return;
     }
-    if (strcmp(name, "view_hborder") == 0) {
+    if (id == BV_VIEW_HBORDER) {
         if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
             runner->currentRoom->views[arrayIndex].borderX = RValue_toInt32(val);
         }
         return;
     }
-    if (strcmp(name, "view_vborder") == 0) {
+    if (id == BV_VIEW_VBORDER) {
         if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
             runner->currentRoom->views[arrayIndex].borderY = RValue_toInt32(val);
         }
         return;
     }
-    if (strcmp(name, "view_object") == 0) {
+    if (id == BV_VIEW_OBJECT) {
         if (arrayIndex >= 0 && MAX_VIEWS > arrayIndex) {
             runner->currentRoom->views[arrayIndex].objectId = RValue_toInt32(val);
         }
@@ -521,79 +724,87 @@ void VMBuiltins_setVariable(VMContext* ctx, const char* name, RValue val, int32_
     }
 
     // Background properties
-    if (strcmp(name, "background_visible") == 0) {
+    if (id == BV_BACKGROUND_VISIBLE) {
         if (arrayIndex >= 0 && MAX_BACKGROUNDS > arrayIndex) runner->backgrounds[arrayIndex].visible = RValue_toBool(val);
         return;
     }
-    if (strcmp(name, "background_index") == 0) {
+    if (id == BV_BACKGROUND_INDEX) {
         if (arrayIndex >= 0 && MAX_BACKGROUNDS > arrayIndex) runner->backgrounds[arrayIndex].backgroundIndex = RValue_toInt32(val);
         return;
     }
-    if (strcmp(name, "background_x") == 0) {
+    if (id == BV_BACKGROUND_X) {
         if (arrayIndex >= 0 && MAX_BACKGROUNDS > arrayIndex) runner->backgrounds[arrayIndex].x = (float) RValue_toReal(val);
         return;
     }
-    if (strcmp(name, "background_y") == 0) {
+    if (id == BV_BACKGROUND_Y) {
         if (arrayIndex >= 0 && MAX_BACKGROUNDS > arrayIndex) runner->backgrounds[arrayIndex].y = (float) RValue_toReal(val);
         return;
     }
-    if (strcmp(name, "background_hspeed") == 0) {
+    if (id == BV_BACKGROUND_HSPEED) {
         if (arrayIndex >= 0 && MAX_BACKGROUNDS > arrayIndex) runner->backgrounds[arrayIndex].speedX = (float) RValue_toReal(val);
         return;
     }
-    if (strcmp(name, "background_vspeed") == 0) {
+    if (id == BV_BACKGROUND_VSPEED) {
         if (arrayIndex >= 0 && MAX_BACKGROUNDS > arrayIndex) runner->backgrounds[arrayIndex].speedY = (float) RValue_toReal(val);
         return;
     }
-    if (strcmp(name, "background_alpha") == 0) {
+    if (id == BV_BACKGROUND_ALPHA) {
         if (arrayIndex >= 0 && MAX_BACKGROUNDS > arrayIndex) runner->backgrounds[arrayIndex].alpha = (float) RValue_toReal(val);
         return;
     }
-    if (strcmp(name, "background_color") == 0 || strcmp(name, "background_colour") == 0) {
+    if (id == BV_BACKGROUND_COLOR || id == BV_BACKGROUND_COLOUR) {
         runner->backgroundColor = (uint32_t) RValue_toInt32(val);
         return;
     }
 
     // Room properties
-    if (strcmp(name, "room") == 0) {
+    if (id == BV_ROOM) {
         runner->pendingRoom = RValue_toInt32(val);
         return;
     }
-    if (strcmp(name, "room_persistent") == 0) {
+    if (id == BV_ROOM_PERSISTENT) {
         runner->currentRoom->persistent = RValue_toBool(val);
         return;
     }
 
     // Read-only variables (silently ignore)
-    if (strcmp(name, "os_type") == 0 || strcmp(name, "os_windows") == 0 ||
-        strcmp(name, "os_ps4") == 0 || strcmp(name, "os_psvita") == 0 ||
-        strcmp(name, "id") == 0 || strcmp(name, "object_index") == 0 ||
-        strcmp(name, "current_time") == 0 ||
-        strcmp(name, "view_current") == 0 || strcmp(name, "path_index") == 0) {
+    if (id == BV_OS_TYPE || id == BV_OS_WINDOWS ||
+        id == BV_OS_PS4 || id == BV_OS_PSVITA ||
+        id == BV_ID || id == BV_OBJECT_INDEX ||
+        id == BV_CURRENT_TIME ||
+        id == BV_VIEW_CURRENT || id == BV_PATH_INDEX) {
         fprintf(stderr, "VM: Warning - attempted write to read-only built-in '%s'\n", name);
         return;
     }
 
     // argument[N] - array-style write to script arguments
-    if (strcmp(name, "argument") == 0) {
+    if (id == BV_ARGUMENT) {
         if (ctx->scriptArgs != nullptr && ctx->scriptArgCount > arrayIndex && arrayIndex >= 0) {
-            RValue_free(&ctx->scriptArgs[arrayIndex]);
-            ctx->scriptArgs[arrayIndex] = val;
+            setScriptArg(&ctx->scriptArgs[arrayIndex], val);
         }
         return;
     }
 
     // Argument variables
-    const int argNumber = extractArgumentNumber(name);
+    const int argNumber = id >= BV_ARGUMENT_BASE && id < BV_ARGUMENT_BASE + 16
+        ? id - BV_ARGUMENT_BASE : -1;
     if (argNumber != -1) {
         if (ctx->scriptArgs != nullptr && ctx->scriptArgCount > argNumber) {
-            RValue_free(&ctx->scriptArgs[argNumber]);
-            ctx->scriptArgs[argNumber] = val;
+            setScriptArg(&ctx->scriptArgs[argNumber], val);
         }
         return;
     }
 
     fprintf(stderr, "VM: Unhandled built-in variable write '%s' (arrayIndex=%d)\n", name, arrayIndex);
+}
+
+// Dynamic names (for example variable_instance_get) retain the original API.
+RValue VMBuiltins_getVariable(VMContext* ctx, const char* name, int32_t arrayIndex) {
+    return VMBuiltins_getVariableResolved(ctx, name, VMBuiltins_resolveVariable(name), arrayIndex);
+}
+
+void VMBuiltins_setVariable(VMContext* ctx, const char* name, RValue val, int32_t arrayIndex) {
+    VMBuiltins_setVariableResolved(ctx, name, VMBuiltins_resolveVariable(name), val, arrayIndex);
 }
 
 // ===[ BUILTIN FUNCTION IMPLEMENTATIONS ]===
@@ -1126,6 +1337,7 @@ static RValue builtinRoomGoto(VMContext* ctx, RValue* args, int32_t argCount) {
     if (1 > argCount) return RValue_makeUndefined();
     Runner* runner = requireNotNullMessage(ctx->runner, "VM: room_goto called but no runner!");
     runner->pendingRoom = RValue_toInt32(args[0]);
+    VM_traceState(ctx, "room_goto", runner->pendingRoom);
     return RValue_makeUndefined();
 }
 
@@ -1618,6 +1830,39 @@ static RValue builtin_audioChannelNum(VMContext* ctx, RValue* args, [[maybe_unus
     return RValue_makeUndefined();
 }
 
+__attribute__((weak)) void VM_platformSoundTrace(const char* message) {
+    (void) message;
+}
+
+// Reports each distinct (sound, script chain) once, to find what keeps playing a sound.
+static void traceSoundCaller(VMContext* ctx, int32_t soundIndex) {
+    enum { MAX_TRACES = 96 };
+    static uint32_t seen[MAX_TRACES];
+    static int seenCount;
+
+    DataWin* dw = ctx->dataWin;
+    if (seenCount >= MAX_TRACES || (uint32_t) soundIndex >= dw->sond.count) return;
+
+    char message[384];
+    const char* soundName = dw->sond.sounds[soundIndex].name;
+    int used = snprintf(message, sizeof(message), "wiiu_sound: %s from %s",
+        soundName != NULL ? soundName : "?", VM_getCallerName(ctx));
+    CallFrame* frame = ctx->callStack;
+    for (int depth = 0; depth < 3 && frame != NULL && used > 0 && (size_t) used < sizeof(message); depth++) {
+        used += snprintf(message + used, sizeof(message) - (size_t) used, " <- %s",
+            frame->savedCodeName != NULL ? frame->savedCodeName : "?");
+        frame = frame->parent;
+    }
+
+    uint32_t hash = 2166136261u;
+    for (const char* c = message; *c != '\0'; c++) hash = (hash ^ (uint8_t) *c) * 16777619u;
+    for (int i = 0; i < seenCount; i++) {
+        if (seen[i] == hash) return;
+    }
+    seen[seenCount++] = hash;
+    VM_platformSoundTrace(message);
+}
+
 static RValue builtin_audioPlaySound(VMContext* ctx, RValue* args, [[maybe_unused]] int32_t argCount) {
     AudioSystem* audio = getAudioSystem(ctx);
     if (audio == nullptr) return RValue_makeReal(-1.0);
@@ -1630,6 +1875,7 @@ static RValue builtin_audioPlaySound(VMContext* ctx, RValue* args, [[maybe_unuse
     }
     int32_t priority = RValue_toInt32(args[1]);
     bool loop = RValue_toBool(args[2]);
+    traceSoundCaller(ctx, soundIndex);
     int32_t instanceId = audio->vtable->playSound(audio, soundIndex, priority, loop);
     return RValue_makeReal((double) instanceId);
 }

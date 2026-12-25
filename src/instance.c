@@ -7,6 +7,15 @@
 #include <stb/ds/stb_ds.h>
 #include "utils.h"
 
+#ifdef __WIIU__
+// Game-thread-only counters; no heap allocations or per-instance logging.
+static uint32_t diagCreated, diagFreed;
+void Instance_diagCounts(uint32_t* created, uint32_t* freed) {
+    *created = diagCreated;
+    *freed = diagFreed;
+}
+#endif
+
 Instance* Instance_create(uint32_t instanceId, int32_t objectIndex, double x, double y) {
     Instance* inst = safeCalloc(1, sizeof(Instance));
     inst->instanceId = instanceId;
@@ -50,6 +59,9 @@ Instance* Instance_create(uint32_t instanceId, int32_t objectIndex, double x, do
         inst->alarm[i] = -1;
     }
 
+#ifdef __WIIU__
+    ++diagCreated;
+#endif
     return inst;
 }
 
@@ -72,6 +84,9 @@ void Instance_free(Instance* instance) {
     hmfree(instance->selfArrayVarTracker);
 
     free(instance);
+#ifdef __WIIU__
+    ++diagFreed;
+#endif
 }
 
 // Compute speed and direction from hspeed/vspeed (HTML5: Compute_Speed1)

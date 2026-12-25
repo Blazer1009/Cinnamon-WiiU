@@ -1,6 +1,7 @@
 // vm.c: runs the bytecode of the game
 
 #include "vm.h"
+#include "runner_keyboard.h"
 #include "vm_builtins.h"
 #include "instance.h"
 #include "runner.h"
@@ -14,6 +15,140 @@
 
 #include <stb/ds/stb_ds.h>
 
+// Bytecode operands already contain FUNC and VARI indices. Cache the names'
+// resolved targets rather than hashing/comparing the same strings in hot loops.
+struct VMFunctionTarget {
+    BuiltinFunc builtin;
+    int32_t codeIndex; // -1 if no script was found
+};
+
+static int32_t builtinVariableId(VMContext* ctx, const Variable* var) {
+    return ctx->builtinVariableIds[var - ctx->dataWin->vari.variables];
+}
+
+#ifdef __WIIU__
+#include <coreinit/time.h>
+
+// Deep profiling is enabled for a single selected draw event on sparse frames.
+// The game RNG is never touched. No allocations or I/O inside the VM hot loop.
+enum { DETAIL_FUNC_SLOTS = 256, DETAIL_MASK = 15 };
+typedef struct {
+    uint32_t calls, samples;
+    uint64_t ticks;
+} VMDetailStat;
+typedef struct {
+    uint32_t id;
+    const char* name;
+    VMDetailStat stat;
+} VMDetailFunc;
+static struct {
+    VMContext* active;
+    uint32_t rng, events, funcOverflow, builtinCalls;
+    OSTime start;
+    uint64_t eventTicks;
+    VMDetailStat op[256];
+    VMDetailFunc funcs[DETAIL_FUNC_SLOTS];
+} detail;
+
+static const char* opcodeName(uint8_t opcode);
+
+void VM_drawDetailReset(void) {
+    // Keep the sampling stream alive across windows so loops do not alias.
+    uint32_t seed = detail.rng ? detail.rng : 0x73e2a1d5u;
+    memset(&detail, 0, sizeof(detail));
+    detail.rng = seed;
+}
+void VM_drawDetailEnter(VMContext* ctx) {
+    detail.start = OSGetTime();
+    detail.active = ctx;
+    ++detail.events;
+}
+void VM_drawDetailLeave(void) {
+    detail.active = NULL;
+    detail.eventTicks += (uint64_t)(OSGetTime() - detail.start);
+}
+static bool detailSample(void) {
+    uint32_t x = detail.rng;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    detail.rng = x;
+    return (x & DETAIL_MASK) == 0;
+}
+static VMDetailStat* detailBuiltin(uint32_t id, const char* name) {
+    ++detail.builtinCalls;
+    for (unsigned i = 0; i < DETAIL_FUNC_SLOTS; ++i) {
+        VMDetailFunc* f = &detail.funcs[(id+i)%DETAIL_FUNC_SLOTS];
+        if (!f->stat.calls || f->id == id) {
+            f->id = id;
+            f->name = name;
+            ++f->stat.calls;
+            return &f->stat;
+        }
+    }
+    ++detail.funcOverflow;
+    return NULL;
+}
+static double detailMs(uint64_t ticks) {
+    return (double)OSTicksToMicroseconds(ticks)/1000.0;
+}
+static double detailEstimate(const VMDetailStat* s) {
+    return s->samples ? detailMs(s->ticks) * (double)s->calls / s->samples : 0.0;
+}
+
+// Append only complete entries. The fixed buffers limit SD log traffic.
+static void detailAppend(char* line, size_t cap, const char* name, const VMDetailStat* s) {
+    size_t off = strlen(line);
+    char entry[160];
+    int n = snprintf(entry, sizeof(entry), " %.60s:%u/%u/%.3f", name ? name : "?",
+        (unsigned)s->calls, (unsigned)s->samples, detailEstimate(s));
+    if (n > 0 && (size_t)n < sizeof(entry) && (size_t)n < cap-off)
+        memcpy(line+off, entry, (size_t)n+1);
+}
+
+void VM_drawDetailReport(int32_t room, int32_t code, const char* name, void (*log)(const char*)) {
+    if (!detail.events) return;
+    char line[2048];
+    uint64_t instructions = 0;
+    for (unsigned i = 0; i < 256; ++i) instructions += detail.op[i].calls;
+    snprintf(line, sizeof(line),
+        "wiiu_vm_detail: room=%d code=%d name=%.96s events=%u event_ms=%.3f instructions=%llu call_ops=%u builtin_calls=%u overflow=%u sample_rate=1/16",
+        (int)room, (int)code, name ? name : "-", (unsigned)detail.events,
+        detailMs(detail.eventTicks), (unsigned long long)instructions,
+        (unsigned)detail.op[OP_CALL].calls, (unsigned)detail.builtinCalls, (unsigned)detail.funcOverflow);
+    log(line);
+
+    // Entries are calls / timed samples / estimated aggregate milliseconds.
+    // Call, Ret and Exit are counted but not timed. No double counting of
+    // nested script calls: builtin body timing is inclusive, and VM profiling
+    // is paused while a builtin executes (including any reentrant scripts).
+    snprintf(line, sizeof(line), "wiiu_vm_ops: room=%d code=%d calls/samples/est_ms", (int)room, (int)code);
+    for (unsigned i = 0; i < 256; ++i) {
+        if (detail.op[i].calls) detailAppend(line, sizeof(line), opcodeName((uint8_t)i), &detail.op[i]);
+    }
+    log(line);
+
+    // Rank by estimated time; unmeasured functions are shown separately by
+    // frequency when no timed functions remain. Estimates are noisy at low n.
+    bool used[DETAIL_FUNC_SLOTS] = {0};
+    snprintf(line, sizeof(line), "wiiu_vm_builtins: room=%d code=%d calls/samples/est_ms", (int)room, (int)code);
+    for (unsigned rank = 0; rank < 10; ++rank) {
+        int best = -1;
+        for (unsigned i = 0; i < DETAIL_FUNC_SLOTS; ++i) {
+            const VMDetailStat* s = &detail.funcs[i].stat;
+            if (used[i] || !s->calls) continue;
+            if (best < 0 || detailEstimate(s) > detailEstimate(&detail.funcs[best].stat) ||
+                (detailEstimate(s) == detailEstimate(&detail.funcs[best].stat) &&
+                 s->calls > detail.funcs[best].stat.calls)) best = (int)i;
+        }
+        if (best < 0) break;
+        used[best] = true;
+        detailAppend(line, sizeof(line), detail.funcs[best].name, &detail.funcs[best].stat);
+    }
+    log(line);
+}
+#endif
+
 // ===[ Stack Operations ]===
 
 static bool shouldTraceStack(VMContext* ctx) {
@@ -21,24 +156,30 @@ static bool shouldTraceStack(VMContext* ctx) {
     return shgeti(ctx->stackToBeTraced, "*") != -1 || shgeti(ctx->stackToBeTraced, ctx->currentCodeName) != -1;
 }
 
-static void stackPush(VMContext* ctx, RValue val) {
+// Keep the rarely used tracing/formatting code out of the interpreter hot path.
+static __attribute__((noinline)) void traceStackPush(VMContext* ctx, RValue val) {
+    if (!shouldTraceStack(ctx)) return;
+    char* valStr = RValue_toStringTyped(val);
+    fprintf(stderr, "VM: [%s] PUSH %s [stack=%d -> %d]\n", ctx->currentCodeName, valStr, ctx->stack.top, ctx->stack.top + 1);
+    free(valStr);
+}
+static __attribute__((noinline)) void traceStackPop(VMContext* ctx, RValue val) {
+    if (!shouldTraceStack(ctx)) return;
+    char* valStr = RValue_toStringTyped(val);
+    fprintf(stderr, "VM: [%s] POP  %s [stack=%d -> %d]\n", ctx->currentCodeName, valStr, ctx->stack.top + 1, ctx->stack.top);
+    free(valStr);
+}
+
+static inline void stackPush(VMContext* ctx, RValue val) {
     require(VM_STACK_SIZE > ctx->stack.top);
-    if (shouldTraceStack(ctx)) {
-        char* valStr = RValue_toStringTyped(val);
-        fprintf(stderr, "VM: [%s] PUSH %s [stack=%d -> %d]\n", ctx->currentCodeName, valStr, ctx->stack.top, ctx->stack.top + 1);
-        free(valStr);
-    }
+    if (__builtin_expect(shlen(ctx->stackToBeTraced) != 0, 0)) traceStackPush(ctx, val);
     ctx->stack.slots[ctx->stack.top++] = val;
 }
 
-static RValue stackPop(VMContext* ctx) {
+static inline RValue stackPop(VMContext* ctx) {
     require(ctx->stack.top > 0);
     RValue val = ctx->stack.slots[--ctx->stack.top];
-    if (shouldTraceStack(ctx)) {
-        char* valStr = RValue_toStringTyped(val);
-        fprintf(stderr, "VM: [%s] POP  %s [stack=%d -> %d]\n", ctx->currentCodeName, valStr, ctx->stack.top + 1, ctx->stack.top);
-        free(valStr);
-    }
+    if (__builtin_expect(shlen(ctx->stackToBeTraced) != 0, 0)) traceStackPop(ctx, val);
     return val;
 }
 
@@ -160,15 +301,62 @@ static uint32_t resolveFuncOperand(const uint8_t* extraData) {
 
 // Key encoding for array maps: upper 32 bits = varID, lower 32 bits = array index
 static int64_t arrayMapKey(int32_t varID, int32_t arrayIndex) {
-    return ((int64_t) varID << 32) | (uint32_t) arrayIndex;
+    return (int64_t)(((uint64_t)(uint32_t)varID << 32) | (uint32_t)arrayIndex);
 }
 
-// Read from an array map, returning default RValue_makeReal(0.0) if not found
-// Returns a non-owning copy: the array map retains ownership of any owned strings.
-static RValue arrayMapGet(ArrayMapEntry* map, int32_t varID, int32_t arrayIndex) {
+// Cache only successful indices, verifying the current key on every hit.
+// Even reallocation, swap-delete or reuse of a map address cannot return
+// a stale value: the value is always read from the current map.
+static inline uint32_t lookupSlot(uintptr_t map, uint32_t varID, uint32_t arrayIndex, uint32_t mask) {
+    uint32_t h = (uint32_t)(map >> 4) ^ (uint32_t)(map >> 13);
+    h ^= varID * 0x9e3779b1u;
+    h ^= arrayIndex * 0x85ebca6bu;
+    h ^= h >> 16;
+    return h & mask;
+}
+
+static inline ptrdiff_t selfLookupIndex(VMContext* ctx, SelfVarEntry* map, int32_t varID) {
+    size_t count = hmlenu(map);
+    if (!count) return -1;
+    uintptr_t address = (uintptr_t)map;
+    VMLookupHint* hint = &ctx->selfLookup[lookupSlot(address, (uint32_t)varID, 0, VM_SELF_LOOKUP_SLOTS-1)];
+    ptrdiff_t idx = hint->index;
+    if (hint->mapIdentity == address && (size_t)idx < count && map[idx].key == varID) return idx;
+    idx = hmgeti(map, varID);
+    if (idx >= 0) *hint = (VMLookupHint){ address, idx };
+    return idx;
+}
+
+static inline RValue selfLookupValue(VMContext* ctx, SelfVarEntry* map, int32_t varID) {
+    ptrdiff_t idx = selfLookupIndex(ctx, map, varID);
+    if (idx < 0) return RValue_makeUndefined();
+    RValue result = map[idx].value;
+    result.ownsString = false;
+    return result;
+}
+
+// Read from an array map, returning default RValue_makeReal(0.0) if not found.
+// Empty maps must not call hmgeti: the library allocates a default entry for
+// a null map, which would be lost when the local map pointer goes out of scope.
+static RValue arrayMapGet(VMContext* ctx, ArrayMapEntry* map, int32_t varID, int32_t arrayIndex) {
+    size_t count = hmlenu(map);
+    if (!count) return RValue_makeReal(0.0);
     int64_t k = arrayMapKey(varID, arrayIndex);
-    ptrdiff_t idx = hmgeti(map, k);
-    if (0 > idx) return RValue_makeReal(0.0);
+    // Dense arrays often have their logical index at the same physical slot.
+    // Check the full key before using that slot, including after map mutations.
+    if ((size_t)arrayIndex < count && map[arrayIndex].key == k) {
+        RValue result = map[arrayIndex].value;
+        result.ownsString = false;
+        return result;
+    }
+    uintptr_t address = (uintptr_t)map;
+    VMLookupHint* hint = &ctx->arrayLookup[lookupSlot(address, (uint32_t)varID, (uint32_t)arrayIndex, VM_ARRAY_LOOKUP_SLOTS-1)];
+    ptrdiff_t idx = hint->index;
+    if (hint->mapIdentity != address || (size_t)idx >= count || map[idx].key != k) {
+        idx = hmgeti(map, k);
+        if (idx < 0) return RValue_makeReal(0.0);
+        *hint = (VMLookupHint){ address, idx };
+    }
     RValue result = map[idx].value;
     result.ownsString = false;
     return result;
@@ -177,16 +365,18 @@ static RValue arrayMapGet(ArrayMapEntry* map, int32_t varID, int32_t arrayIndex)
 // Write to an array map
 static void arrayMapSet(ArrayMapEntry** map, int32_t varID, int32_t arrayIndex, RValue val) {
     int64_t k = arrayMapKey(varID, arrayIndex);
-    // Free old value if it exists
-    ptrdiff_t idx = hmgeti(*map, k);
-    if (idx >= 0) {
-        RValue_free(&(*map)[idx].value);
-    }
-    // If storing a non-owning string, make an owning copy
+    // If storing a non-owning string, make an owning copy (before freeing: it may be the old value)
     if (val.type == RVALUE_STRING && !val.ownsString && val.string != nullptr) {
         val = RValue_makeOwnedString(safeStrdup(val.string));
     }
-    hmput(*map, k, val);
+    // Free old value if it exists
+    ptrdiff_t idx = hmlenu(*map) ? hmgeti(*map, k) : -1;
+    if (idx >= 0) {
+        RValue_free(&(*map)[idx].value);
+        (*map)[idx].value = val;
+    } else {
+        hmput(*map, k, val);
+    }
 }
 
 // ===[ Array Alias Resolution ]===
@@ -210,11 +400,11 @@ static int32_t resolveArrayAlias(RValue* vars, uint32_t varCount, int32_t varID)
 }
 
 // Hashmap version of resolveArrayAlias for sparse self vars (SelfVarEntry* hashmap).
-static int32_t resolveArrayAliasHm(SelfVarEntry* vars, int32_t varID) {
+static int32_t resolveArrayAliasHm(VMContext* ctx, SelfVarEntry* vars, int32_t varID) {
     int32_t current = varID;
     int hops = 0;
     while (true) {
-        ptrdiff_t idx = hmgeti(vars, current);
+        ptrdiff_t idx = selfLookupIndex(ctx, vars, current);
         if (0 > idx || vars[idx].value.type != RVALUE_ARRAY_REF) break;
         current = vars[idx].value.int32;
         if (++hops >= MAX_ARRAY_ALIAS_HOPS) {
@@ -269,10 +459,24 @@ typedef struct {
 // Pops array index (and optional stacktop value) from the stack if the varRef
 // indicates an array or stacktop access. Returns { .arrayIndex = -1, .isArray = false }
 // for plain variable access.
-static ArrayAccess popArrayAccess(VMContext* ctx, uint32_t varRef) {
+static inline ArrayAccess popArrayAccess(VMContext* ctx, uint32_t varRef) {
     uint8_t varType = (varRef >> 24) & 0xF8;
     if (varType == VARTYPE_ARRAY) {
-        // For array reads, GMS pushes: instanceType then arrayIndex (arrayIndex on top)
+        // For array reads, GMS pushes: instanceType then arrayIndex (arrayIndex on top).
+        // Non-string operands need no destruction. Read them in place and
+        // update the stack once; preserve the original traced/string path.
+        int32_t top = ctx->stack.top;
+        if (top >= 2 && shlen(ctx->stackToBeTraced) == 0) {
+            const RValue* index = &ctx->stack.slots[top-1];
+            const RValue* scope = &ctx->stack.slots[top-2];
+            if (index->type != RVALUE_STRING && scope->type != RVALUE_STRING) {
+                int32_t arrayIndex = RValue_toInt32(*index);
+                int32_t instanceType = RValue_toInt32(*scope);
+                ctx->stack.top = top-2;
+                return (ArrayAccess){ .arrayIndex = arrayIndex, .instanceType = instanceType,
+                    .isArray = true, .hasInstanceType = true };
+            }
+        }
         RValue indexVal = stackPop(ctx);
         int32_t arrayIndex = RValue_toInt32(indexVal);
         RValue_free(&indexVal);
@@ -284,6 +488,13 @@ static ArrayAccess popArrayAccess(VMContext* ctx, uint32_t varRef) {
         return (ArrayAccess){ .arrayIndex = arrayIndex, .instanceType = instanceType, .isArray = true, .hasInstanceType = true };
     }
     if (varType == VARTYPE_STACKTOP) {
+        int32_t top = ctx->stack.top;
+        if (top > 0 && shlen(ctx->stackToBeTraced) == 0 && ctx->stack.slots[top-1].type != RVALUE_STRING) {
+            int32_t instanceType = RValue_toInt32(ctx->stack.slots[top-1]);
+            ctx->stack.top = top-1;
+            return (ArrayAccess){ .arrayIndex = -1, .isArray = false,
+                .hasInstanceType = true, .instanceType = instanceType };
+        }
         RValue stacktop = stackPop(ctx);
         int32_t instanceType = RValue_toInt32(stacktop);
         RValue_free(&stacktop);
@@ -334,11 +545,8 @@ static Instance* findInstanceByTarget(VMContext* ctx, int32_t target) {
     return nullptr;
 }
 
-static RValue resolveVariableRead(VMContext* ctx, int32_t instanceType, uint32_t varRef) {
-    Variable* varDef = resolveVarDef(ctx, varRef);
-
-    ArrayAccess access = popArrayAccess(ctx, varRef);
-
+static __attribute__((noinline)) RValue resolveVariableReadSlow(VMContext* ctx, int32_t instanceType,
+        uint32_t varRef, Variable* varDef, ArrayAccess access) {
     // Use instance type from stack when available (VARTYPE_ARRAY / VARTYPE_STACKTOP)
     int32_t originalInstanceType = instanceType;
     if (access.hasInstanceType) {
@@ -372,7 +580,7 @@ static RValue resolveVariableRead(VMContext* ctx, int32_t instanceType, uint32_t
         Instance* savedInstance = (Instance*) ctx->currentInstance;
         bool needsInstanceSwap = (instanceType >= 0) || (instanceType == INSTANCE_OTHER);
         if (needsInstanceSwap) ctx->currentInstance = targetInstance;
-        RValue result = VMBuiltins_getVariable(ctx, varDef->name, access.arrayIndex);
+        RValue result = VMBuiltins_getVariableResolved(ctx, varDef->name, builtinVariableId(ctx, varDef), access.arrayIndex);
         if (needsInstanceSwap) ctx->currentInstance = savedInstance;
 
         // Trace built-in variable reads
@@ -406,10 +614,10 @@ static RValue resolveVariableRead(VMContext* ctx, int32_t instanceType, uint32_t
     if (access.isArray) {
         switch (instanceType) {
             case INSTANCE_LOCAL:
-                return arrayMapGet(ctx->localArrayMap, varDef->varID, access.arrayIndex);
+                return arrayMapGet(ctx, ctx->localArrayMap, varDef->varID, access.arrayIndex);
             case INSTANCE_GLOBAL: {
                 int32_t resolvedVarID = resolveArrayAlias(ctx->globalVars, ctx->globalVarCount, varDef->varID);
-                RValue result = arrayMapGet(ctx->globalArrayMap, resolvedVarID, access.arrayIndex);
+                RValue result = arrayMapGet(ctx, ctx->globalArrayMap, resolvedVarID, access.arrayIndex);
                 if (shouldTraceVariable(ctx->varReadsToBeTraced, "global", nullptr, varDef->name)) {
                     char* rvalueAsString = RValue_toStringTyped(result);
                     if (access.hasInstanceType && originalInstanceType != instanceType) {
@@ -425,8 +633,8 @@ static RValue resolveVariableRead(VMContext* ctx, int32_t instanceType, uint32_t
             default: {
                 Instance* inst = targetInstance;
                 if (inst != nullptr) {
-                    int32_t resolvedVarID = resolveArrayAliasHm(inst->selfVars, varDef->varID);
-                    RValue result = arrayMapGet(inst->selfArrayMap, resolvedVarID, access.arrayIndex);
+                    int32_t resolvedVarID = resolveArrayAliasHm(ctx, inst->selfVars, varDef->varID);
+                    RValue result = arrayMapGet(ctx, inst->selfArrayMap, resolvedVarID, access.arrayIndex);
                     if (shouldTraceVariable(ctx->varReadsToBeTraced, ctx->dataWin->objt.objects[inst->objectIndex].name, "self", varDef->name)) {
                         char* rvalueAsString = RValue_toStringTyped(result);
                         if (access.hasInstanceType && originalInstanceType != instanceType) {
@@ -457,7 +665,7 @@ static RValue resolveVariableRead(VMContext* ctx, int32_t instanceType, uint32_t
             // If the scalar slot already has an array ref, return it as-is
             if (ctx->globalVars[varDef->varID].type == RVALUE_ARRAY_REF) {
                 result = ctx->globalVars[varDef->varID];
-            } else if (hmgeti(ctx->globalArrayVarTracker, varDef->varID) >= 0) {
+            } else if (hmlenu(ctx->globalArrayVarTracker) && hmgeti(ctx->globalArrayVarTracker, varDef->varID) >= 0) {
                 // Variable has array data but scalar slot is uninitialized - return a self-ref
                 result = RValue_makeArrayRef(varDef->varID);
             } else {
@@ -467,10 +675,10 @@ static RValue resolveVariableRead(VMContext* ctx, int32_t instanceType, uint32_t
         case INSTANCE_SELF:
         default: {
             // Use target instance's sparse selfVars hashmap
-            RValue selfVal = Instance_getSelfVar(targetInstance, varDef->varID);
+            RValue selfVal = selfLookupValue(ctx, targetInstance->selfVars, varDef->varID);
             if (selfVal.type == RVALUE_ARRAY_REF) {
                 result = selfVal;
-            } else if (hmgeti(targetInstance->selfArrayVarTracker, varDef->varID) >= 0) {
+            } else if (hmlenu(targetInstance->selfArrayVarTracker) && hmgeti(targetInstance->selfArrayVarTracker, varDef->varID) >= 0) {
                 result = RValue_makeArrayRef(varDef->varID);
             } else {
                 result = selfVal;
@@ -500,20 +708,74 @@ static RValue resolveVariableRead(VMContext* ctx, int32_t instanceType, uint32_t
     return result;
 }
 
+// The common self/global/local reads do not need object searches or trace
+// formatting. Decode once, then use the same live maps and alias resolution.
+// Unusual scopes and any enabled variable tracing use the original slow path.
+static inline RValue resolveVariableRead(VMContext* ctx, int32_t instanceType, uint32_t varRef) {
+    Variable* varDef = resolveVarDef(ctx, varRef);
+    ArrayAccess access = popArrayAccess(ctx, varRef);
+    int32_t scope = access.hasInstanceType ? access.instanceType : instanceType;
+    if (shlen(ctx->varReadsToBeTraced) == 0 &&
+        (scope == INSTANCE_SELF || scope == INSTANCE_GLOBAL || scope == INSTANCE_LOCAL)) {
+        int32_t id = varDef->varID;
+        if (id == -6) {
+            // These scopes never swap currentInstance in the slow path.
+            return VMBuiltins_getVariableResolved(ctx, varDef->name, builtinVariableId(ctx, varDef), access.arrayIndex);
+        }
+        if (scope == INSTANCE_SELF) {
+            Instance* inst = ctx->currentInstance;
+            if (inst) {
+                if (access.isArray) {
+                    int32_t resolved = resolveArrayAliasHm(ctx, inst->selfVars, id);
+                    return arrayMapGet(ctx, inst->selfArrayMap, resolved, access.arrayIndex);
+                }
+                RValue result = selfLookupValue(ctx, inst->selfVars, id);
+                if (result.type != RVALUE_ARRAY_REF && hmlenu(inst->selfArrayVarTracker) &&
+                    hmgeti(inst->selfArrayVarTracker, id) >= 0) {
+                    return RValue_makeArrayRef(id);
+                }
+                return result;
+            }
+        } else if (scope == INSTANCE_GLOBAL) {
+            if (access.isArray) {
+                int32_t resolved = resolveArrayAlias(ctx->globalVars, ctx->globalVarCount, id);
+                return arrayMapGet(ctx, ctx->globalArrayMap, resolved, access.arrayIndex);
+            }
+            require(ctx->globalVarCount > (uint32_t)id);
+            RValue result = ctx->globalVars[id];
+            if (result.type != RVALUE_ARRAY_REF && hmlenu(ctx->globalArrayVarTracker) &&
+                hmgeti(ctx->globalArrayVarTracker, id) >= 0) {
+                return RValue_makeArrayRef(id);
+            }
+            result.ownsString = false;
+            return result;
+        } else {
+            // Unlike PushLoc, generic Push with local array scope does not
+            // follow scalar aliases in the original interpreter.
+            if (access.isArray) return arrayMapGet(ctx, ctx->localArrayMap, id, access.arrayIndex);
+            require(ctx->localVarCount > (uint32_t)id);
+            RValue result = ctx->localVars[id];
+            result.ownsString = false;
+            return result;
+        }
+    }
+    return resolveVariableReadSlow(ctx, instanceType, varRef, varDef, access);
+}
+
 // Helper: write a variable value to a single specific instance (always copies, never moves the original val)
 static void writeSingleInstanceVariable(VMContext* ctx, Instance* inst, Variable* varDef, ArrayAccess* access, RValue val) {
     // Built-in variable (varID == -6 sentinel)
     if (varDef->varID == -6) {
         Instance* savedInstance = (Instance*) ctx->currentInstance;
         ctx->currentInstance = inst;
-        VMBuiltins_setVariable(ctx, varDef->name, val, access->arrayIndex);
+        VMBuiltins_setVariableResolved(ctx, varDef->name, builtinVariableId(ctx, varDef), val, access->arrayIndex);
         ctx->currentInstance = savedInstance;
         return;
     }
 
     // Array write
     if (access->isArray) {
-        int32_t resolvedVarID = resolveArrayAliasHm(inst->selfVars, varDef->varID);
+        int32_t resolvedVarID = resolveArrayAliasHm(ctx, inst->selfVars, varDef->varID);
         RValue valCopy = (val.type == RVALUE_STRING && val.string != nullptr) ? RValue_makeOwnedString(safeStrdup(val.string)) : val;
         arrayMapSet(&inst->selfArrayMap, resolvedVarID, access->arrayIndex, valCopy);
         hmput(inst->selfArrayVarTracker, resolvedVarID, 1);
@@ -524,8 +786,50 @@ static void writeSingleInstanceVariable(VMContext* ctx, Instance* inst, Variable
     Instance_setSelfVar(inst, varDef->varID, val);
 }
 
+extern void VM_platformSoundTrace(const char* message);
+
+// Temporary: records what sets the player-control flag and what changes rooms.
+// Only changes of value are logged, with a hard limit on the number of lines.
+void VM_traceState(VMContext* ctx, const char* what, int32_t value) {
+    static int32_t lastInteract = INT32_MIN;
+    static int lines;
+    if (strcmp(what, "interact") == 0) {
+        if (value == lastInteract) return;
+        lastInteract = value;
+    }
+    if (lines >= 1500 || ctx->runner == NULL) return;
+    lines++;
+    char message[256];
+    snprintf(message, sizeof(message), "wiiu_state: frame=%d room=%d %s=%d by %s",
+        (int) ((Runner*) ctx->runner)->frameCount, (int) ((Runner*) ctx->runner)->currentRoomIndex,
+        what, (int) value, ctx->currentCodeName != NULL ? ctx->currentCodeName : "?");
+    VM_platformSoundTrace(message);
+}
+
+// Arrow keys, confirm, cancel and menu presses: at most 12 per room.
+void VM_traceKeys(VMContext* ctx) {
+    static const int32_t keys[] = { 37, 38, 39, 40, 'Z', 'X', 'C', 13, 16, 17 };
+    static int room = -1, count;
+    Runner* runner = (Runner*) ctx->runner;
+    if (runner->currentRoomIndex != room) {
+        room = runner->currentRoomIndex;
+        count = 0;
+    }
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]) && count < 12; i++) {
+        if (!RunnerKeyboard_checkPressed(runner->keyboard, keys[i])) continue;
+        count++;
+        char message[128];
+        snprintf(message, sizeof(message), "wiiu_key: frame=%d room=%d key=%d",
+            (int) runner->frameCount, room, (int) keys[i]);
+        VM_platformSoundTrace(message);
+    }
+}
+
 static void resolveVariableWrite(VMContext* ctx, int32_t instanceType, uint32_t varRef, RValue val) {
     Variable* varDef = resolveVarDef(ctx, varRef);
+    if (varDef->name[0] == 'i' && strcmp(varDef->name, "interact") == 0) {
+        VM_traceState(ctx, "interact", RValue_toInt32(val));
+    }
 
     ArrayAccess access = popArrayAccess(ctx, varRef);
 
@@ -587,7 +891,7 @@ static void resolveVariableWrite(VMContext* ctx, int32_t instanceType, uint32_t 
         Instance* savedInstance = (Instance*) ctx->currentInstance;
         bool needsInstanceSwap = (instanceType >= 0) || (instanceType == INSTANCE_OTHER);
         if (needsInstanceSwap) ctx->currentInstance = targetInstance;
-        VMBuiltins_setVariable(ctx, varDef->name, val, access.arrayIndex);
+        VMBuiltins_setVariableResolved(ctx, varDef->name, builtinVariableId(ctx, varDef), val, access.arrayIndex);
         if (needsInstanceSwap) ctx->currentInstance = savedInstance;
 
         // Trace built-in variable writes
@@ -614,6 +918,7 @@ static void resolveVariableWrite(VMContext* ctx, int32_t instanceType, uint32_t 
             }
         }
 
+        RValue_free(&val);
         return;
     }
 
@@ -642,7 +947,7 @@ static void resolveVariableWrite(VMContext* ctx, int32_t instanceType, uint32_t 
             default: {
                 Instance* inst = targetInstance;
                 if (inst != nullptr) {
-                    int32_t resolvedVarID = resolveArrayAliasHm(inst->selfVars, varDef->varID);
+                    int32_t resolvedVarID = resolveArrayAliasHm(ctx, inst->selfVars, varDef->varID);
                     arrayMapSet(&inst->selfArrayMap, resolvedVarID, access.arrayIndex, val);
                     hmput(inst->selfArrayVarTracker, resolvedVarID, 1);
                     if (shouldTraceVariable(ctx->varWritesToBeTraced, ctx->dataWin->objt.objects[inst->objectIndex].name, "self", varDef->name)) {
@@ -673,24 +978,22 @@ static void resolveVariableWrite(VMContext* ctx, int32_t instanceType, uint32_t 
         case INSTANCE_LOCAL: {
             require(ctx->localVarCount > (uint32_t) varDef->varID);
             RValue* dest = &ctx->localVars[varDef->varID];
-            RValue_free(dest);
             if (val.type == RVALUE_STRING && !val.ownsString && val.string != nullptr) {
-                *dest = RValue_makeOwnedString(safeStrdup(val.string));
-            } else {
-                *dest = val;
+                val = RValue_makeOwnedString(safeStrdup(val.string));
             }
+            RValue_free(dest);
+            *dest = val;
             return;
         }
         case INSTANCE_GLOBAL: {
             require(ctx->globalVarCount > (uint32_t) varDef->varID);
             shouldLogGlobal = shouldTraceVariable(ctx->varWritesToBeTraced, "global", nullptr, varDef->name);
             RValue* dest = &ctx->globalVars[varDef->varID];
-            RValue_free(dest);
             if (val.type == RVALUE_STRING && !val.ownsString && val.string != nullptr) {
-                *dest = RValue_makeOwnedString(safeStrdup(val.string));
-            } else {
-                *dest = val;
+                val = RValue_makeOwnedString(safeStrdup(val.string));
             }
+            RValue_free(dest);
+            *dest = val;
             if (shouldLogGlobal) {
                 char* rvalueAsString = RValue_toStringTyped(*dest);
                 fprintf(stderr, "VM: [%s] WRITE global.%s = %s\n", ctx->currentCodeName, varDef->name, rvalueAsString);
@@ -711,7 +1014,8 @@ static void resolveVariableWrite(VMContext* ctx, int32_t instanceType, uint32_t 
                 fprintf(stderr, "VM: [%s] WRITE %s.%s = %s (instanceId=%d)\n", ctx->currentCodeName, obj->name, varDef->name, rvalueAsString, inst->instanceId);
                 free(rvalueAsString);
             }
-            // val ownership transferred to Instance_setSelfVar, don't free here
+            // Instance_setSelfVar stored its own copy, so release ours.
+            RValue_free(&val);
             return;
         }
     }
@@ -803,7 +1107,7 @@ static void handlePushScoped(VMContext* ctx, uint32_t instr, const uint8_t* extr
     RValue val;
     if (access.isArray) {
         int32_t resolvedVarID = resolveArrayAlias(variables, count, varDef->varID);
-        val = arrayMapGet(variableMap, resolvedVarID, access.arrayIndex);
+        val = arrayMapGet(ctx, variableMap, resolvedVarID, access.arrayIndex);
         if (shouldTraceVariable(traceMap, scopeName, altScopeName, varDef->name)) {
             char* rvalueAsString = RValue_toStringTyped(val);
             fprintf(stderr, "VM: [%s] READ %s.%s[%d] -> %s\n", ctx->currentCodeName, scopeName, varDef->name, access.arrayIndex, rvalueAsString);
@@ -837,7 +1141,7 @@ static void handlePushBltn(VMContext* ctx, uint32_t instr, const uint8_t* extraD
 
     ArrayAccess access = popArrayAccess(ctx, varRef);
 
-    RValue val = VMBuiltins_getVariable(ctx, varDef->name, access.arrayIndex);
+    RValue val = VMBuiltins_getVariableResolved(ctx, varDef->name, builtinVariableId(ctx, varDef), access.arrayIndex);
     stackPush(ctx,val);
 }
 
@@ -923,7 +1227,7 @@ static void handlePop(VMContext* ctx, uint32_t instr, const uint8_t* extraData) 
                     Instance* inst = runner->instances[i];
                     if (!inst->active || !VM_isObjectOrDescendant(ctx->dataWin, inst->objectIndex, instanceType)) continue;
                     ctx->currentInstance = inst;
-                    VMBuiltins_setVariable(ctx, varDef->name, val, arrayIndex);
+                    VMBuiltins_setVariableResolved(ctx, varDef->name, builtinVariableId(ctx, varDef), val, arrayIndex);
                 }
                 ctx->currentInstance = savedInstance;
             } else if (instanceType >= 0) {
@@ -932,18 +1236,19 @@ static void handlePop(VMContext* ctx, uint32_t instr, const uint8_t* extraData) 
                 if (target != nullptr) {
                     Instance* savedInstance = (Instance*) ctx->currentInstance;
                     ctx->currentInstance = target;
-                    VMBuiltins_setVariable(ctx, varDef->name, val, arrayIndex);
+                    VMBuiltins_setVariableResolved(ctx, varDef->name, builtinVariableId(ctx, varDef), val, arrayIndex);
                     ctx->currentInstance = savedInstance;
                 }
             } else if (instanceType == INSTANCE_OTHER && ctx->otherInstance != nullptr) {
                 Instance* savedInstance = (Instance*) ctx->currentInstance;
                 ctx->currentInstance = (Instance*) ctx->otherInstance;
-                VMBuiltins_setVariable(ctx, varDef->name, val, arrayIndex);
+                VMBuiltins_setVariableResolved(ctx, varDef->name, builtinVariableId(ctx, varDef), val, arrayIndex);
                 ctx->currentInstance = savedInstance;
             } else {
                 // INSTANCE_SELF or other special types: use current instance
-                VMBuiltins_setVariable(ctx, varDef->name, val, arrayIndex);
+                VMBuiltins_setVariableResolved(ctx, varDef->name, builtinVariableId(ctx, varDef), val, arrayIndex);
             }
+            RValue_free(&val);
         } else {
             switch (instanceType) {
                 case INSTANCE_LOCAL:
@@ -982,7 +1287,7 @@ static void handlePop(VMContext* ctx, uint32_t instr, const uint8_t* extraData) 
                         }
                     }
                     if (inst != nullptr) {
-                        int32_t resolvedVarID = resolveArrayAliasHm(inst->selfVars, varDef->varID);
+                        int32_t resolvedVarID = resolveArrayAliasHm(ctx, inst->selfVars, varDef->varID);
                         arrayMapSet(&inst->selfArrayMap, resolvedVarID, arrayIndex, val);
                         hmput(inst->selfArrayVarTracker, resolvedVarID, 1);
                         if (shouldTraceVariable(ctx->varWritesToBeTraced, ctx->dataWin->objt.objects[inst->objectIndex].name, "self", varDef->name)) {
@@ -1198,9 +1503,35 @@ static void handleConv(VMContext* ctx, uint32_t instr) {
     uint8_t srcType = instrType1(instr);
     uint8_t dstType = instrType2(instr);
 
-    RValue val = stackPop(ctx);
-
     uint8_t convKey = (dstType << 4) | srcType;
+    // These existing cases return exactly the original RValue. When stack
+    // tracing is disabled there is no observable pop/push, so leave it in place.
+    if (shlen(ctx->stackToBeTraced) == 0) {
+        switch (convKey) {
+            case 0x00: case 0x22: case 0x33: case 0x44: case 0x66:
+            case 0x50: case 0x51: case 0x52: case 0x53: case 0x54:
+            case 0x55: case 0x56: case 0x5F: case 0x2F: case 0xF2:
+                require(ctx->stack.top > 0 && VM_STACK_SIZE >= ctx->stack.top);
+                return;
+            default: break;
+        }
+        // Non-string Variable conversions can update the live slot directly.
+        // No string ownership or stack trace side effects are skipped.
+        if (ctx->stack.top > 0) {
+            RValue* slot = &ctx->stack.slots[ctx->stack.top-1];
+            if (slot->type != RVALUE_STRING) {
+                switch (convKey) {
+                    case 0x05: case 0x15: *slot = RValue_makeReal(RValue_toReal(*slot)); return;
+                    case 0x25: case 0xF5: *slot = RValue_makeInt32(RValue_toInt32(*slot)); return;
+                    case 0x35: *slot = RValue_makeInt64(RValue_toInt64(*slot)); return;
+                    case 0x45: *slot = RValue_makeBool(RValue_toBool(*slot)); return;
+                    default: break;
+                }
+            }
+        }
+    }
+
+    RValue val = stackPop(ctx);
     RValue result;
 
     switch (convKey) {
@@ -1392,7 +1723,10 @@ static void handleCall(VMContext* ctx, uint32_t instr, const uint8_t* extraData)
         }
     }
 
-    bool functionIsBeingTraced = shgeti(ctx->functionCallsToBeTraced, "*") != -1 || shgeti(ctx->functionCallsToBeTraced, funcName) != -1 || shgeti(ctx->functionCallsToBeTraced, ctx->currentCodeName) != -1;
+    bool functionIsBeingTraced = shlen(ctx->functionCallsToBeTraced) > 0 &&
+        (shgeti(ctx->functionCallsToBeTraced, "*") != -1 ||
+         shgeti(ctx->functionCallsToBeTraced, funcName) != -1 ||
+         shgeti(ctx->functionCallsToBeTraced, ctx->currentCodeName) != -1);
     char* functionArgumentList = nullptr;
     if (functionIsBeingTraced) {
         functionArgumentList = safeStrdup("");
@@ -1415,9 +1749,24 @@ static void handleCall(VMContext* ctx, uint32_t instr, const uint8_t* extraData)
     }
 
     // Check built-in functions first
-    BuiltinFunc builtin = VMBuiltins_find(funcName);
+    const struct VMFunctionTarget* target = &ctx->functionTargets[funcIndex];
+    BuiltinFunc builtin = target->builtin;
     if (builtin != nullptr) {
+#ifdef __WIIU__
+        bool profileBuiltin = detail.active == ctx;
+        VMDetailStat* stat = profileBuiltin ? detailBuiltin(funcIndex, funcName) : NULL;
+        bool timed = stat && detailSample();
+        if (profileBuiltin) detail.active = NULL;
+        OSTime started = timed ? OSGetTime() : 0;
+#endif
         RValue result = builtin(ctx, args, argCount);
+#ifdef __WIIU__
+        if (timed) {
+            stat->ticks += (uint64_t)(OSGetTime() - started);
+            ++stat->samples;
+        }
+        if (profileBuiltin) detail.active = ctx;
+#endif
         // Free arguments
         if (args != nullptr) {
             repeat(argCount, i) {
@@ -1437,9 +1786,9 @@ static void handleCall(VMContext* ctx, uint32_t instr, const uint8_t* extraData)
         return;
     }
 
-    // Look up script/user function via funcMap
-    ptrdiff_t mapIdx = shgeti(ctx->funcMap, (char*) funcName);
-    if (0 > mapIdx) {
+    // Use the script target resolved at VM initialization.
+    int32_t codeIndex = target->codeIndex;
+    if (codeIndex < 0) {
         // Log once per (callingCode, funcName) pair
         const char* callerName = VM_getCallerName(ctx);
         char* dedupKey = VM_createDedupKey(callerName, funcName);
@@ -1462,7 +1811,6 @@ static void handleCall(VMContext* ctx, uint32_t instr, const uint8_t* extraData)
         return;
     }
 
-    int32_t codeIndex = ctx->funcMap[mapIdx].value;
     RValue result = VM_callCodeIndex(ctx, codeIndex, args, argCount);
 
     if (functionIsBeingTraced) {
@@ -1701,6 +2049,9 @@ static const char* opcodeName(uint8_t opcode) {
 static void formatInstruction(VMContext* ctx, const uint8_t* bytecodeBase, uint32_t instrAddr, uint32_t instr, const uint8_t* extraData, char* opcodeStr, size_t opcodeSize, char* operandStr, size_t operandSize, char* commentStr, size_t commentSize);
 
 static RValue executeLoop(VMContext* ctx) {
+#ifdef __WIIU__
+    const bool profileLoop = detail.active == ctx;
+#endif
     while (ctx->codeEnd > ctx->ip) {
         uint32_t instrAddr = ctx->ip;
         uint32_t instr = BinaryUtils_readUint32(ctx->bytecodeBase + ctx->ip);
@@ -1728,6 +2079,15 @@ static RValue executeLoop(VMContext* ctx) {
             }
         }
 
+#ifdef __WIIU__
+        VMDetailStat* opStat = profileLoop ? &detail.op[opcode] : NULL;
+        bool timedOp = false;
+        if (opStat) {
+            ++opStat->calls;
+            timedOp = opcode != OP_CALL && opcode != OP_RET && opcode != OP_EXIT && detailSample();
+        }
+        OSTime opStart = timedOp ? OSGetTime() : 0;
+#endif
         switch (opcode) {
             // Push instructions
             case OP_PUSH:
@@ -1830,6 +2190,12 @@ static RValue executeLoop(VMContext* ctx) {
                 fprintf(stderr, "VM: Unknown opcode 0x%02X at offset %u\n", opcode, instrAddr);
                 abort();
         }
+#ifdef __WIIU__
+        if (timedOp) {
+            opStat->ticks += (uint64_t)(OSGetTime() - opStart);
+            ++opStat->samples;
+        }
+#endif
     }
 
     return RValue_makeUndefined();
@@ -1918,6 +2284,28 @@ VMContext* VM_create(DataWin* dataWin) {
     // Register built-in functions
     VMBuiltins_registerAll();
 
+    // Builtins retain precedence over user scripts, as in the original CALL path.
+    if (dataWin->func.functionCount) {
+        ctx->functionTargets = safeCalloc(dataWin->func.functionCount, sizeof(*ctx->functionTargets));
+        repeat(dataWin->func.functionCount, i) {
+            const char* name = dataWin->func.functions[i].name;
+            struct VMFunctionTarget* target = &ctx->functionTargets[i];
+            target->codeIndex = -1;
+            if (!name) continue;
+            target->builtin = VMBuiltins_find(name);
+            if (!target->builtin) {
+                ptrdiff_t index = shgeti(ctx->funcMap, (char*) name);
+                if (index >= 0) target->codeIndex = ctx->funcMap[index].value;
+            }
+        }
+    }
+    if (dataWin->vari.variableCount) {
+        ctx->builtinVariableIds = safeCalloc(dataWin->vari.variableCount, sizeof(*ctx->builtinVariableIds));
+        repeat(dataWin->vari.variableCount, i) {
+            ctx->builtinVariableIds[i] = VMBuiltins_resolveVariable(dataWin->vari.variables[i].name);
+        }
+    }
+
     fprintf(stderr, "VM: Initialized with %u global vars, sparse self vars (hashmap), %u functions mapped\n", ctx->globalVarCount, (uint32_t) shlen(ctx->funcMap));
 
     return ctx;
@@ -1974,9 +2362,22 @@ CodeLocals* VM_resolveCodeLocals(VMContext* ctx, const char* codeName) {
     return codeLocals;
 }
 
+// Turn borrowed strings on the stack into private copies, so that code run by a
+// nested script or event cannot free them while the caller still needs them.
+void VM_pinStackStrings(VMContext* ctx) {
+    for (int32_t i = 0; i < ctx->stack.top; i++) {
+        RValue* slot = &ctx->stack.slots[i];
+        if (slot->type == RVALUE_STRING && !slot->ownsString && slot->string != nullptr) {
+            *slot = RValue_makeOwnedString(safeStrdup(slot->string));
+        }
+    }
+}
+
 RValue VM_callCodeIndex(VMContext* ctx, int32_t codeIndex, RValue* args, int32_t argCount) {
     require(codeIndex >= 0 && ctx->dataWin->code.count > (uint32_t) codeIndex);
     CodeEntry* code = &ctx->dataWin->code.entries[codeIndex];
+
+    VM_pinStackStrings(ctx);
 
     // Save current frame
     CallFrame* frame = safeMalloc(sizeof(CallFrame));
@@ -2014,8 +2415,8 @@ RValue VM_callCodeIndex(VMContext* ctx, int32_t codeIndex, RValue* args, int32_t
         ctx->scriptArgs = safeMalloc((uint32_t) argCount * sizeof(RValue));
         repeat(argCount, argIdx) {
             RValue argCopy = args[argIdx];
-            if (argCopy.type == RVALUE_STRING && argCopy.ownsString && argCopy.string != nullptr) {
-                argCopy.string = safeStrdup(argCopy.string);
+            if (argCopy.type == RVALUE_STRING && argCopy.string != nullptr) {
+                argCopy = RValue_makeOwnedString(safeStrdup(argCopy.string));
             }
             ctx->scriptArgs[argIdx] = argCopy;
         }
@@ -2601,6 +3002,9 @@ void VM_free(VMContext* ctx) {
 
     // Free array var trackers
     hmfree(ctx->globalArrayVarTracker);
+
+    free(ctx->functionTargets);
+    free(ctx->builtinVariableIds);
 
     // Free hash maps
     shfree(ctx->funcMap);

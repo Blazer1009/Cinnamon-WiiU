@@ -104,6 +104,8 @@ typedef struct {
 
     uint32_t perfFrameCount;
     double perfSceneMs;
+    double perfFinishMs;
+    uint32_t perfSceneWaitCount;
     double perfRenderTvMs;
     double perfRenderDrcMs;
     uint32_t perfFlushCount;

@@ -21,6 +21,138 @@ static void Runner_bootLog(const char* message) {
     Runner_platformBootLog(message);
 }
 
+#ifdef __WIIU__
+#include <coreinit/time.h>
+extern void WiiUDiag_stage(const char* stage);
+extern void WiiUDiag_event(int32_t code, uint32_t instance);
+#define DIAG_STAGE(s) WiiUDiag_stage(s)
+
+
+// Sample one in eight Runner_draw calls, with no heap allocations.
+enum { DP_SETUP, DP_PRE, DP_SORT, DP_NORMAL, DP_POST, DP_TOTAL, DP_TILES, DP_EVENTS, DP_COUNT };
+enum { DP_SLOTS = 256 };
+typedef struct {
+    int32_t code;
+    const char* name;
+    unsigned calls;
+    uint64_t ticks, peak;
+} DrawProfileCode;
+static struct {
+    int32_t room;
+    unsigned draws, samples, overflow;
+    unsigned instances, tiles;
+    uint64_t ticks[DP_COUNT];
+    DrawProfileCode codes[DP_SLOTS];
+    bool active, inEvent, detailArmed;
+    int32_t detailCode;
+    const char* detailName;
+    OSTime start, phase;
+} dp;
+
+static double dpMs(uint64_t ticks) {
+    return (double) OSTicksToMicroseconds(ticks) / 1000.0;
+}
+
+void Runner_flushDrawProfile(void) {
+    if (!dp.samples) return;
+    const DrawProfileCode* top = NULL;
+    const DrawProfileCode* peak = NULL;
+    for (unsigned i = 0; i < DP_SLOTS; ++i) {
+        const DrawProfileCode* c = &dp.codes[i];
+        if (!c->calls) continue;
+        if (!top || c->ticks > top->ticks) top = c;
+        if (!peak || c->peak > peak->peak) peak = c;
+    }
+    char line[896];
+    snprintf(line, sizeof(line),
+        "wiiu_draw_profile: room=%d samples=%u avg_ms setup=%.2f pre=%.2f sort=%.2f normal=%.2f post=%.2f total=%.2f tiles=%.2f events=%.2f instances=%.1f room_tiles=%.1f top_code=%d top_name=%.96s top_avg_ms=%.2f top_calls=%u peak_code=%d peak_name=%.96s peak_ms=%.2f overflow=%u",
+        (int) dp.room, dp.samples, dpMs(dp.ticks[DP_SETUP])/dp.samples,
+        dpMs(dp.ticks[DP_PRE])/dp.samples, dpMs(dp.ticks[DP_SORT])/dp.samples,
+        dpMs(dp.ticks[DP_NORMAL])/dp.samples, dpMs(dp.ticks[DP_POST])/dp.samples,
+        dpMs(dp.ticks[DP_TOTAL])/dp.samples, dpMs(dp.ticks[DP_TILES])/dp.samples,
+        dpMs(dp.ticks[DP_EVENTS])/dp.samples, (double) dp.instances/dp.samples,
+        (double) dp.tiles/dp.samples, top ? (int) top->code : -1,
+        top && top->name ? top->name : "-",
+        top ? dpMs(top->ticks)/dp.samples : 0.0, top ? top->calls : 0,
+        peak ? (int) peak->code : -1, peak && peak->name ? peak->name : "-",
+        peak ? dpMs(peak->peak) : 0.0, dp.overflow);
+    Runner_bootLog(line);
+    memset(&dp, 0, sizeof(dp));
+}
+
+static void dpBegin(int32_t room) {
+    if (dp.room != room) {
+        Runner_flushDrawProfile();
+        memset(&dp, 0, sizeof(dp));
+        dp.room = room;
+    }
+    unsigned draw = dp.draws++;
+    dp.active = (draw % 8 == 0);
+    dp.detailArmed = false;
+    dp.detailCode = -1;
+    dp.detailName = NULL;
+    // Deep sample is independent of the regular 1-in-8 draw profile.
+    // Use the largest measured event in this room, only if it is expensive.
+    if (draw % 64 == 4 && dp.samples) {
+        const DrawProfileCode* top = NULL;
+        for (unsigned i = 0; i < DP_SLOTS; ++i) {
+            const DrawProfileCode* c = &dp.codes[i];
+            if (c->calls && (!top || c->ticks > top->ticks)) top = c;
+        }
+        if (top && dpMs(top->ticks)/dp.samples >= 2.0) {
+            dp.detailArmed = true;
+            dp.detailCode = top->code;
+            dp.detailName = top->name;
+            VM_drawDetailReset();
+        }
+    }
+    if (dp.active) dp.start = dp.phase = OSGetTime();
+}
+static void dpMark(unsigned phase) {
+    if (!dp.active) return;
+    OSTime now = OSGetTime();
+    dp.ticks[phase] += now - dp.phase;
+    dp.phase = now;
+}
+static void dpFinish(unsigned instances, unsigned tiles) {
+    if (dp.detailArmed) {
+        VM_drawDetailReport(dp.room, dp.detailCode, dp.detailName, Runner_bootLog);
+        dp.detailArmed = false;
+        dp.detailCode = -1;
+    }
+    if (!dp.active) return;
+    OSTime now = OSGetTime();
+    dp.ticks[DP_POST] += now - dp.phase;
+    dp.ticks[DP_TOTAL] += now - dp.start;
+    dp.instances += instances;
+    dp.tiles += tiles;
+    dp.active = false;
+    if (++dp.samples >= 15) {
+        int32_t room = dp.room;
+        unsigned draws = dp.draws;
+        Runner_flushDrawProfile();
+        dp.room = room;
+        dp.draws = draws;
+    }
+}
+static void dpEvent(int32_t code, const char* name, uint64_t ticks) {
+    dp.ticks[DP_EVENTS] += ticks;
+    unsigned slot = (uint32_t) code % DP_SLOTS;
+    for (unsigned i = 0; i < DP_SLOTS; ++i) {
+        DrawProfileCode* c = &dp.codes[(slot+i)%DP_SLOTS];
+        if (!c->calls || c->code == code) {
+            c->code = code;
+            c->name = name;
+            ++c->calls;
+            c->ticks += ticks;
+            if (ticks > c->peak) c->peak = ticks;
+            return;
+        }
+    }
+    ++dp.overflow;
+}
+#endif
+
 // ===[ Helper: Find event action in object hierarchy ]===
 // Walks the parent chain starting from objectIndex to find an event handler.
 // Returns the EventAction's codeId, or -1 if not found.
@@ -86,6 +218,7 @@ static void executeCode(Runner* runner, Instance* instance, int32_t codeId) {
     RValue* savedLocalVars = vm->localVars;
     uint32_t savedLocalVarCount = vm->localVarCount;
     ArrayMapEntry* savedLocalArrayMap = vm->localArrayMap;
+    VM_pinStackStrings(vm);
     int32_t savedStackTop = vm->stack.top;
 
     // Save stack values (VM_executeCode resets stack.top to 0, which would let
@@ -100,8 +233,27 @@ static void executeCode(Runner* runner, Instance* instance, int32_t codeId) {
     setVMInstanceContext(vm, instance);
 
     // Execute
+#ifdef __WIIU__
+    WiiUDiag_event(codeId, instance ? instance->instanceId : 0);
+    // Attribute nested calls to the outer draw event, avoiding double-counting.
+    bool profileEvent = dp.active && !dp.inEvent && vm->currentEventType == EVENT_DRAW;
+    OSTime eventStart = 0;
+    if (profileEvent) { dp.inEvent = true; eventStart = OSGetTime(); }
+    bool detailEvent = dp.detailArmed && !dp.inEvent && dp.detailCode == codeId && vm->currentEventType == EVENT_DRAW;
+    if (detailEvent) { dp.inEvent = true; VM_drawDetailEnter(vm); }
+#endif
     RValue result = VM_executeCode(vm, codeId);
     RValue_free(&result);
+#ifdef __WIIU__
+    if (detailEvent) { VM_drawDetailLeave(); dp.inEvent = false; }
+    if (profileEvent) {
+        uint64_t eventTicks = OSGetTime() - eventStart;
+        const char* eventName = (uint32_t) codeId < runner->dataWin->code.count
+            ? runner->dataWin->code.entries[codeId].name : NULL;
+        dpEvent(codeId, eventName, eventTicks);
+        dp.inEvent = false;
+    }
+#endif
 
     // Restore instance context
     restoreVMInstanceContext(vm, savedInstance);
@@ -215,7 +367,27 @@ void Runner_executeEventFromObject(Runner* runner, Instance* instance, int32_t s
     vm->currentEventObjectIndex = savedEventObjectIndex;
 }
 
+// Once a room change is requested, GameMaker starts no more step, input or
+// collision events. Alarms still run for persistent instances and rooms.
+// Without this, a later Step event can overwrite state the room change just set.
+static bool skippedByRoomChange(Runner* runner, Instance* instance, int32_t eventType) {
+    if (runner->pendingRoom == -1) return false;
+    switch (eventType) {
+        case EVENT_STEP:
+        case EVENT_KEYBOARD:
+        case EVENT_KEYPRESS:
+        case EVENT_KEYRELEASE:
+        case EVENT_COLLISION:
+            return true;
+        case EVENT_ALARM:
+            return !(instance->persistent || runner->currentRoom->persistent);
+        default:
+            return false;
+    }
+}
+
 void Runner_executeEvent(Runner* runner, Instance* instance, int32_t eventType, int32_t eventSubtype) {
+    if (skippedByRoomChange(runner, instance, eventType)) return;
     Runner_executeEventFromObject(runner, instance, instance->objectIndex, eventType, eventSubtype);
 }
 
@@ -318,7 +490,15 @@ static void fireDrawSubtype(Runner* runner, Instance** drawList, int32_t drawCou
     }
 }
 
+#ifndef __WIIU__
+#define DIAG_STAGE(s) ((void)0)
+#endif
+
 void Runner_draw(Runner* runner) {
+    DIAG_STAGE("draw: collect/sort instances");
+#ifdef __WIIU__
+    dpBegin(runner->currentRoomIndex);
+#endif
     // Collect active + visible instances for event dispatch
     Instance** drawList = nullptr;
     int32_t count = (int32_t) arrlen(runner->instances);
@@ -335,6 +515,10 @@ void Runner_draw(Runner* runner) {
         qsort(drawList, drawCount, sizeof(Instance*), compareInstanceDepth);
     }
 
+#ifdef __WIIU__
+    dpMark(DP_SETUP);
+#endif
+    DIAG_STAGE("draw: backgrounds/pre");
     // Draw non-foreground backgrounds (behind everything)
     Runner_drawBackgrounds(runner, false);
 
@@ -342,6 +526,10 @@ void Runner_draw(Runner* runner) {
     fireDrawSubtype(runner, drawList, drawCount, DRAW_PRE);
     fireDrawSubtype(runner, drawList, drawCount, DRAW_BEGIN);
 
+#ifdef __WIIU__
+    dpMark(DP_PRE);
+#endif
+    DIAG_STAGE("draw: sort tiles/instances");
     // DRAW_NORMAL: build a unified drawable list of tiles + instances, sorted by depth
     Drawable* drawables = nullptr;
 
@@ -369,6 +557,10 @@ void Runner_draw(Runner* runner) {
         qsort(drawables, drawableCount, sizeof(Drawable), compareDrawableDepth);
     }
 
+#ifdef __WIIU__
+    dpMark(DP_SORT);
+#endif
+    DIAG_STAGE("draw: tile/instance events");
     // Draw interleaved tiles and instances
     repeat(drawableCount, i) {
         Drawable* d = &drawables[i];
@@ -406,7 +598,13 @@ void Runner_draw(Runner* runner) {
                     }
                 }
 
+#ifdef __WIIU__
+                OSTime tileStart = dp.active ? OSGetTime() : 0;
+#endif
                 Renderer_drawTile(runner->renderer, tile, offsetX, offsetY);
+#ifdef __WIIU__
+                if (dp.active) dp.ticks[DP_TILES] += OSGetTime() - tileStart;
+#endif
             }
         } else {
             Instance* inst = d->instance;
@@ -426,7 +624,11 @@ void Runner_draw(Runner* runner) {
     }
 
     arrfree(drawables);
+#ifdef __WIIU__
+    dpMark(DP_NORMAL);
+#endif
 
+    DIAG_STAGE("draw: foreground/GUI");
     fireDrawSubtype(runner, drawList, drawCount, DRAW_END);
 
     // Draw foreground backgrounds (in front of instances, behind GUI)
@@ -438,6 +640,9 @@ void Runner_draw(Runner* runner) {
     fireDrawSubtype(runner, drawList, drawCount, DRAW_GUI_END);
 
     arrfree(drawList);
+#ifdef __WIIU__
+    dpFinish((unsigned) drawCount, (unsigned) room->tileCount);
+#endif
 }
 
 // ===[ Instance Creation Helper ]===
@@ -865,6 +1070,7 @@ void Runner_initFirstRoom(Runner* runner) {
 // ===[ Collision Event Dispatch ]===
 
 static void executeCollisionEvent(Runner* runner, Instance* self, Instance* other, int32_t targetObjectIndex) {
+    if (skippedByRoomChange(runner, self, EVENT_COLLISION)) return;
     VMContext* vm = runner->vmContext;
 
     // Save event context
@@ -901,12 +1107,49 @@ static void executeCollisionEvent(Runner* runner, Instance* self, Instance* othe
     vm->otherInstance = savedOtherInstance;
 }
 
+// GameMaker runs collision events grouped by object, in ascending object index,
+// not in the order the instances were placed in the room. When one instance
+// touches two objects whose handlers write the same variable (Undertale's wet
+// and dry footstep spots), the order decides the result.
+typedef struct {
+    Instance* inst;
+    int32_t objectIndex;
+    int32_t roomOrder;
+} CollisionSelf;
+
+static int compareCollisionSelf(const void* a, const void* b) {
+    const CollisionSelf* x = (const CollisionSelf*) a;
+    const CollisionSelf* y = (const CollisionSelf*) b;
+    if (x->objectIndex != y->objectIndex) return x->objectIndex < y->objectIndex ? -1 : 1;
+    return (x->roomOrder > y->roomOrder) - (x->roomOrder < y->roomOrder);
+}
+
+static bool hasCollisionHandlers(DataWin* dataWin, int32_t objectIndex) {
+    for (int depth = 0; objectIndex >= 0 && dataWin->objt.count > (uint32_t) objectIndex && 32 > depth; depth++) {
+        GameObject* obj = &dataWin->objt.objects[objectIndex];
+        if (obj->eventLists[EVENT_COLLISION].eventCount > 0) return true;
+        objectIndex = obj->parentId;
+    }
+    return false;
+}
+
 static void dispatchCollisionEvents(Runner* runner) {
     DataWin* dataWin = runner->dataWin;
     int32_t count = (int32_t) arrlen(runner->instances);
 
+    static CollisionSelf* selves = nullptr;
+    arrsetlen(selves, 0);
     repeat(count, i) {
-        Instance* self = runner->instances[i];
+        Instance* inst = runner->instances[i];
+        if (!inst->active || !hasCollisionHandlers(dataWin, inst->objectIndex)) continue;
+        CollisionSelf entry = { inst, inst->objectIndex, (int32_t) i };
+        arrput(selves, entry);
+    }
+    int32_t selfCount = (int32_t) arrlen(selves);
+    if (selfCount > 1) qsort(selves, selfCount, sizeof(CollisionSelf), compareCollisionSelf);
+
+    repeat(selfCount, i) {
+        Instance* self = selves[i].inst;
         if (!self->active) continue;
 
         // Walk the parent chain to find all collision event handlers for this object
@@ -1177,9 +1420,11 @@ void Runner_step(Runner* runner) {
     // Scroll backgrounds
     Runner_scrollBackgrounds(runner);
 
+    DIAG_STAGE("step: begin");
     // Execute Begin Step for all instances
     Runner_executeEventForAll(runner, EVENT_STEP, STEP_BEGIN);
 
+    DIAG_STAGE("step: keyboard");
     // Dispatch keyboard events
     RunnerKeyboardState* kb = runner->keyboard;
     for (int32_t key = 0; GML_KEY_COUNT > key; key++) {
@@ -1198,6 +1443,7 @@ void Runner_step(Runner* runner) {
         }
     }
 
+    DIAG_STAGE("step: alarms");
     // Process alarms for all instances
     int32_t alarmCount = (int32_t) arrlen(runner->instances);
     repeat(alarmCount, i) {
@@ -1226,9 +1472,11 @@ void Runner_step(Runner* runner) {
         }
     }
 
+    DIAG_STAGE("step: normal");
     // Execute Normal Step for all instances
     Runner_executeEventForAll(runner, EVENT_STEP, STEP_NORMAL);
 
+    DIAG_STAGE("step: motion");
     // Apply motion: friction, gravity, then x += hspeed, y += vspeed
     int32_t motionCount = (int32_t) arrlen(runner->instances);
     repeat(motionCount, mi) {
@@ -1266,18 +1514,22 @@ void Runner_step(Runner* runner) {
         }
     }
 
+    DIAG_STAGE("step: outside room");
     // Dispatch outside room events
     dispatchOutsideRoomEvents(runner);
 
+    DIAG_STAGE("step: collisions");
     // Dispatch collision events
     dispatchCollisionEvents(runner);
 
+    DIAG_STAGE("step: end");
     // Execute End Step for all instances
     Runner_executeEventForAll(runner, EVENT_STEP, STEP_END);
 
     // Update view following and clamping
     updateViews(runner);
 
+    DIAG_STAGE("step: animation");
     // Advance image_index by image_speed for all active instances
     int32_t animCount = (int32_t) arrlen(runner->instances);
     repeat(animCount, i) {
@@ -1299,6 +1551,9 @@ void Runner_step(Runner* runner) {
         }
     }
 
+    VM_traceKeys(runner->vmContext);
+
+    DIAG_STAGE("step: room transition");
     // Handle room transition
     if (runner->pendingRoom == ROOM_RESTARTGAME) {
         fprintf(stderr, "Runner: game_restart requested, resetting game state\n");
@@ -1387,6 +1642,7 @@ void Runner_step(Runner* runner) {
 
     }
 
+    DIAG_STAGE("step: cleanup");
     Runner_cleanupDestroyedInstances(runner);
 
     runner->frameCount++;

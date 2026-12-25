@@ -16,7 +16,10 @@
 #include <gx2/state.h>
 #include <gx2/surface.h>
 #include <gx2/swap.h>
+#include <coreinit/debug.h>
 #include <coreinit/memdefaultheap.h>
+#include <coreinit/memheap.h>
+#include <coreinit/memexpheap.h>
 #include <coreinit/mutex.h>
 #include <coreinit/systeminfo.h>
 #include <coreinit/thread.h>
@@ -32,6 +35,8 @@
 #include <whb/gfx.h>
 #include <whb/proc.h>
 #include <whb/sdcard.h>
+#include <whb/crash.h>
+#include <whb/log.h>
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -43,6 +48,130 @@
 static int gBootLogFd = -1;
 static OSTime gLoadingAnimationStartTime = 0;
 static void bootLog(const char* message);
+// Log writes started/finished. A difference on the stall screen means a thread
+// is stuck writing to the SD card.
+static uint32_t gDiagLogStarted;
+static uint32_t gDiagLogFinished;
+
+// Debug-only progress counters. The audio callback never writes to disk.
+static uint32_t gDiagFrame;
+static int32_t gDiagRoom = -1;
+static uint32_t gDiagAudioEntered;
+static uint32_t gDiagAudioFinished;
+static uint32_t gDiagStop;
+static const char* gDiagStage = "startup";
+static const char* gDiagAudioStage = "idle";
+static int32_t gDiagLastEvent = -1;
+static uint32_t gDiagLastInstance;
+static uint32_t gDiagLastMemoryFrame;
+static uint32_t gDiagAllocFailures, gDiagAllocFailureBytes;
+static const char* gDiagAllocFailureKind = "none";
+static uint32_t gDiagGpuWaitStarted, gDiagGpuWaitEnded, gDiagGpuWaitFailed;
+
+// Only failed allocations reach this path; never write to SD from an audio callback.
+void WiiUDiag_allocFailure(const char* kind, size_t bytes) {
+    __atomic_store_n(&gDiagAllocFailureKind, kind, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDiagAllocFailureBytes, (uint32_t) bytes, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&gDiagAllocFailures, 1, __ATOMIC_RELEASE);
+}
+
+void WiiUDiag_stage(const char* stage);
+
+void WiiUDiag_gpuWaitBegin(const char* stage) {
+    WiiUDiag_stage(stage);
+    __atomic_add_fetch(&gDiagGpuWaitStarted, 1, __ATOMIC_RELAXED);
+}
+
+void WiiUDiag_gpuWaitEnd(bool success) {
+    if (!success) __atomic_add_fetch(&gDiagGpuWaitFailed, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&gDiagGpuWaitEnded, 1, __ATOMIC_RELEASE);
+}
+
+// Last event started, not necessarily currently executing (nested events included).
+void WiiUDiag_event(int32_t code, uint32_t instance) {
+    __atomic_store_n(&gDiagLastInstance, instance, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDiagLastEvent, code, __ATOMIC_RELEASE);
+}
+
+void WiiUDiag_audioStage(const char* stage) {
+    __atomic_store_n(&gDiagAudioStage, stage, __ATOMIC_RELEASE);
+}
+
+void WiiUDiag_stage(const char* stage) {
+    __atomic_store_n(&gDiagStage, stage, __ATOMIC_RELEASE);
+}
+
+// The crash handler may only cover the thread that registers it, so the audio
+// thread registers it too. 0 = not yet, 1 = installed, -1 = failed.
+static int gAudioCrashHandler;
+
+void WiiUDiag_audioEnter(void) {
+    if (__atomic_load_n(&gAudioCrashHandler, __ATOMIC_RELAXED) == 0) {
+        __atomic_store_n(&gAudioCrashHandler, WHBInitCrashHandler() ? 1 : -1, __ATOMIC_RELEASE);
+    }
+    __atomic_add_fetch(&gDiagAudioEntered, 1, __ATOMIC_RELAXED);
+}
+
+void WiiUDiag_audioFinish(void) {
+    WiiUDiag_audioStage("idle");
+    __atomic_add_fetch(&gDiagAudioFinished, 1, __ATOMIC_RELAXED);
+}
+
+static int diagWorkerMain(int argc, void* argv) {
+    (void) argc;
+    (void) argv;
+    uint32_t previous = __atomic_load_n(&gDiagFrame, __ATOMIC_ACQUIRE);
+    unsigned stalled = 0;
+    while (!__atomic_load_n(&gDiagStop, __ATOMIC_ACQUIRE)) {
+        OSSleepTicks(OSMicrosecondsToTicks(250000));
+        if (__atomic_load_n(&gDiagStop, __ATOMIC_ACQUIRE)) break;
+        uint32_t frame = __atomic_load_n(&gDiagFrame, __ATOMIC_ACQUIRE);
+        if (frame != previous) {
+            stalled = 0;
+            previous = frame;
+            continue;
+        }
+        // Do not touch the SD card here: if it (or the log file) is what hung,
+        // a write from this thread would block too and report nothing.
+        // Waiting in the background (HOME menu) is not a freeze.
+        if (!ProcUIInForeground()) {
+            stalled = 0;
+            continue;
+        }
+        if (++stalled != 40) continue;  // 40 x 250 ms = 10 s
+        const char* stage = __atomic_load_n(&gDiagStage, __ATOMIC_ACQUIRE);
+        int room = __atomic_load_n(&gDiagRoom, __ATOMIC_RELAXED);
+        unsigned started = __atomic_load_n(&gDiagAudioEntered, __ATOMIC_RELAXED);
+        unsigned finished = __atomic_load_n(&gDiagAudioFinished, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&gDiagFrame, __ATOMIC_ACQUIRE) != frame) continue;
+        const char* audioStage = __atomic_load_n(&gDiagAudioStage, __ATOMIC_ACQUIRE);
+        int32_t lastEvent = __atomic_load_n(&gDiagLastEvent, __ATOMIC_ACQUIRE);
+        uint32_t lastInstance = __atomic_load_n(&gDiagLastInstance, __ATOMIC_RELAXED);
+        uint32_t lastMemory = __atomic_load_n(&gDiagLastMemoryFrame, __ATOMIC_ACQUIRE);
+        static char line[768];  // OSFatal needs it to stay valid
+        snprintf(line, sizeof(line),
+            "CINNAMON FROZE - photograph this screen,\n"
+            "then hold POWER.\n\n"
+            "frame=%u room=%d\nstage=%s\n"
+            "audio_enter=%u audio_exit=%u\naudio_stage=%s\n"
+            "last_event=%d last_instance=%u\nlast_mem_frame=%u\n"
+            "gpu_wait start=%u end=%u fail=%u\n"
+            "alloc_fail=%u %s %u\n"
+            "log_write start=%u end=%u\n",
+            (unsigned) frame, room, stage, started, finished, audioStage,
+            lastEvent, (unsigned) lastInstance, (unsigned) lastMemory,
+            (unsigned) __atomic_load_n(&gDiagGpuWaitStarted, __ATOMIC_RELAXED),
+            (unsigned) __atomic_load_n(&gDiagGpuWaitEnded, __ATOMIC_RELAXED),
+            (unsigned) __atomic_load_n(&gDiagGpuWaitFailed, __ATOMIC_RELAXED),
+            (unsigned) __atomic_load_n(&gDiagAllocFailures, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gDiagAllocFailureKind, __ATOMIC_RELAXED),
+            (unsigned) __atomic_load_n(&gDiagAllocFailureBytes, __ATOMIC_RELAXED),
+            (unsigned) __atomic_load_n(&gDiagLogStarted, __ATOMIC_RELAXED),
+            (unsigned) __atomic_load_n(&gDiagLogFinished, __ATOMIC_RELAXED));
+        OSFatal(line);
+    }
+    return 0;
+}
 
 typedef struct {
     OSMutex mutex;
@@ -138,6 +267,14 @@ static const WiiUWiimoteKeyMap WIIU_CLASSIC_CONTROLLER_KEY_MAPS[] = {
     { WPAD_CLASSIC_BUTTON_ZL, VK_SHIFT },
 };
 
+// Receives the report from WUT's crash handler and puts it in the boot log.
+static void crashLogHandler(const char* message) {
+    if (gBootLogFd < 0 || message == NULL) return;
+    write(gBootLogFd, message, strlen(message));
+    write(gBootLogFd, "\n", 1);
+    fsync(gBootLogFd);
+}
+
 static void bootLog(const char* message) {
     if (gBootLogFd < 0 || message == NULL) return;
 
@@ -151,6 +288,7 @@ static void bootLog(const char* message) {
     if (strncmp(message, "wiiu_audio: try path=", 21) == 0) return;
     if (strncmp(message, "wiiu_audio: external decode ok", 30) == 0) return;
 
+    __atomic_add_fetch(&gDiagLogStarted, 1, __ATOMIC_RELAXED);
     write(gBootLogFd, message, strlen(message));
     write(gBootLogFd, "\n", 1);
 
@@ -166,6 +304,118 @@ static void bootLog(const char* message) {
     ) {
         fsync(gBootLogFd);
     }
+    __atomic_add_fetch(&gDiagLogFinished, 1, __ATOMIC_RELAXED);
+}
+
+void VM_platformSoundTrace(const char* message) {
+    bootLog(message);
+}
+
+// Query only expanded heaps that provide their own synchronization. A missing
+// or unsupported heap is reported as -1, never as zero free bytes.
+typedef struct {
+    int64_t freeBytes, largestBytes;
+} WiiUHeapSnapshot;
+
+static WiiUHeapSnapshot diagHeapSnapshot(MEMHeapHandle heap) {
+    WiiUHeapSnapshot result = {-1, -1};
+    if (heap != NULL && heap->tag == MEM_EXPANDED_HEAP_TAG &&
+            (heap->flags & MEM_HEAP_FLAG_USE_LOCK) != 0) {
+        result.freeBytes = MEMGetTotalFreeSizeForExpHeap(heap);
+        result.largestBytes = MEMGetAllocatableSizeForExpHeapEx(heap, 32);
+    }
+    return result;
+}
+
+extern void Instance_diagCounts(uint32_t* created, uint32_t* freed);
+
+// Sample completed frames, not the audio callback or watchdog. The reported
+// graphics bytes describe owned surfaces and buffer capacities, not all GX2
+// allocations; the present texture aliases the scene color buffer.
+static void diagMemorySnapshot(Runner* runner, WiiURenderer* renderer, uint32_t frame) {
+    WiiUDiag_stage("memory snapshot: heaps");
+    MEMHeapHandle cpuHeap = MEMFindContainHeap(runner);
+    MEMHeapHandle gpuHeap = renderer->sceneTarget.colorBuffer.surface.image != NULL
+        ? MEMFindContainHeap(renderer->sceneTarget.colorBuffer.surface.image) : NULL;
+    // A small real allocation verifies that the containing-heap reading is
+    // meaningful. The containing heap can be a parent of the real allocator.
+    WiiUDiag_stage("memory snapshot: allocation probe");
+    void* probe = malloc(4096);
+    bool probeOK = probe != NULL;
+    MEMHeapHandle probeHeap = probeOK ? MEMFindContainHeap(probe) : NULL;
+    if (probeOK) free(probe);
+    else WiiUDiag_allocFailure("heap probe", 4096);
+    WiiUDiag_stage("memory snapshot: heap cross-check");
+    MEMHeapHandle mem2Heap = MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2);
+    WiiUHeapSnapshot cpu = diagHeapSnapshot(cpuHeap);
+    bool sameHeap = cpuHeap != NULL && cpuHeap == gpuHeap;
+    WiiUHeapSnapshot gpu = sameHeap ? cpu : diagHeapSnapshot(gpuHeap);
+    WiiUHeapSnapshot mem2 = mem2Heap != NULL && mem2Heap == cpuHeap ? cpu :
+        mem2Heap != NULL && mem2Heap == gpuHeap ? gpu : diagHeapSnapshot(mem2Heap);
+    WiiUHeapSnapshot probeStats = probeHeap != NULL && probeHeap == cpuHeap ? cpu :
+        probeHeap != NULL && probeHeap == gpuHeap ? gpu :
+        probeHeap != NULL && probeHeap == mem2Heap ? mem2 : diagHeapSnapshot(probeHeap);
+    // A completed allocation/free with a zero-free reading is contradictory
+    // evidence, not proof of exhaustion; keep the raw readings for comparison.
+    bool suspectReading = probeOK && probeStats.freeBytes == 0;
+
+    WiiUDiag_stage("memory snapshot: objects");
+    uint64_t textureBytes = 0;
+    uint32_t textureCount = 0;
+    for (uint32_t i = 0; i < renderer->texturePageCount; ++i) {
+        WiiUTexturePage* page = &renderer->texturePages[i];
+        if (page->texture.surface.image != NULL) {
+            textureBytes += page->texture.surface.imageSize;
+            ++textureCount;
+        }
+    }
+    if (renderer->whiteTexture.texture.surface.image != NULL) {
+        textureBytes += renderer->whiteTexture.texture.surface.imageSize;
+        ++textureCount;
+    }
+    uint64_t sceneBytes = renderer->sceneTarget.colorBuffer.surface.image != NULL
+        ? renderer->sceneTarget.colorBuffer.surface.imageSize : 0;
+    uint64_t vertexBytes = (uint64_t) renderer->batchVertexCapacity * sizeof(WiiUBatchVertex);
+    uint64_t commandBytes = (uint64_t) renderer->commandCapacity * sizeof(WiiUQuadCommand);
+
+    uint32_t created, freed;
+    Instance_diagCounts(&created, &freed);
+    uint64_t savedInstances = 0, instanceVars = 0, instanceArrayEntries = 0;
+    if (runner->savedRoomStates != NULL) {
+        for (uint32_t i = 0; i < runner->dataWin->room.count; ++i)
+            savedInstances += (uint64_t) arrlen(runner->savedRoomStates[i].instances);
+    }
+    for (ptrdiff_t i = 0; i < arrlen(runner->instances); ++i) {
+        Instance* inst = runner->instances[i];
+        if (inst == NULL) continue;
+        instanceVars += (uint64_t) hmlen(inst->selfVars);
+        instanceArrayEntries += (uint64_t) hmlen(inst->selfArrayMap);
+    }
+    char line[1280];
+    snprintf(line, sizeof(line),
+        "wiiu_mem12: frame=%u room=%d cpu_free=%lld cpu_largest32=%lld gpu_free=%lld gpu_largest32=%lld shared_heap=%u textures=%u texture_bytes=%llu scene_bytes=%llu vertex_bytes=%llu command_bytes=%llu inst_created=%u inst_freed=%u inst_live=%u room_instances=%u saved_instances=%llu self_vars=%llu self_arrays=%llu global_arrays=%u vm_stack=%d probe_ok=%u probe_matches_cpu=%u probe_free=%lld probe_largest32=%lld heap_read_suspect=%u mem2_free=%lld mem2_largest32=%lld mem2_matches_cpu=%u gpu_wait_start=%u gpu_wait_end=%u gpu_wait_fail=%u alloc_fail=%u last_alloc_kind=%s last_alloc_bytes=%u",
+        (unsigned) frame, runner->currentRoomIndex, (long long) cpu.freeBytes,
+        (long long) cpu.largestBytes, (long long) gpu.freeBytes, (long long) gpu.largestBytes,
+        (unsigned) sameHeap, (unsigned) textureCount, (unsigned long long) textureBytes,
+        (unsigned long long) sceneBytes, (unsigned long long) vertexBytes,
+        (unsigned long long) commandBytes, (unsigned) created, (unsigned) freed,
+        (unsigned) (created - freed), (unsigned) arrlen(runner->instances),
+        (unsigned long long) savedInstances, (unsigned long long) instanceVars,
+        (unsigned long long) instanceArrayEntries, (unsigned) hmlen(runner->vmContext->globalArrayMap),
+        runner->vmContext->stack.top, (unsigned) probeOK,
+        (unsigned) (probeHeap != NULL && probeHeap == cpuHeap),
+        (long long) probeStats.freeBytes, (long long) probeStats.largestBytes,
+        (unsigned) suspectReading, (long long) mem2.freeBytes, (long long) mem2.largestBytes,
+        (unsigned) (mem2Heap != NULL && mem2Heap == cpuHeap),
+        (unsigned) __atomic_load_n(&gDiagGpuWaitStarted, __ATOMIC_RELAXED),
+        (unsigned) __atomic_load_n(&gDiagGpuWaitEnded, __ATOMIC_RELAXED),
+        (unsigned) __atomic_load_n(&gDiagGpuWaitFailed, __ATOMIC_RELAXED),
+        (unsigned) __atomic_load_n(&gDiagAllocFailures, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gDiagAllocFailureKind, __ATOMIC_RELAXED),
+        (unsigned) __atomic_load_n(&gDiagAllocFailureBytes, __ATOMIC_RELAXED));
+    WiiUDiag_stage("memory snapshot: log");
+    bootLog(line);
+    __atomic_store_n(&gDiagLastMemoryFrame, frame, __ATOMIC_RELEASE);
 }
 
 static void openBootLog(void) {
@@ -228,6 +478,65 @@ static int32_t clampRenderDimension(int32_t value, int32_t fallback, int32_t max
 
 static double elapsedMs(OSTime start, OSTime end) {
     return (double) OSTicksToMicroseconds(end - start) / 1000.0;
+}
+
+// Main-thread-only timing windows. All values are wall-clock milliseconds.
+enum {
+    TIMING_INPUT, TIMING_VM, TIMING_AUDIO, TIMING_BEGIN,
+    TIMING_DRAW, TIMING_PRESENT, TIMING_OTHER, TIMING_WORK,
+    TIMING_WAIT, TIMING_TOTAL, TIMING_GAP, TIMING_COUNT
+};
+
+typedef struct {
+    int32_t fromRoom, toRoom;
+    double target;
+    unsigned frames, overBudget, slow;
+    double sum[TIMING_COUNT], peak[TIMING_COUNT];
+} WiiUFrameTiming;
+
+static void flushFrameTiming(WiiUFrameTiming* t) {
+    if (!t->frames) return;
+    static const char* const names[TIMING_COUNT] = {
+        "input", "vm", "audio", "begin", "draw", "present", "other",
+        "work", "wait", "total", "gap"
+    };
+    char line[768];
+    int n = snprintf(line, sizeof(line),
+        "wiiu_timing: room=%d->%d n=%u target=%.2f over_work=%u slow_total=%u avg/peak_ms",
+        (int) t->fromRoom, (int) t->toRoom, t->frames, t->target,
+        t->overBudget, t->slow);
+    if (n > 0 && (size_t) n < sizeof(line)) {
+        size_t used = (size_t) n;
+        for (unsigned i = 0; i < TIMING_COUNT; ++i) {
+            n = snprintf(line + used, sizeof(line) - used, " %s=%.2f/%.2f",
+                names[i], t->sum[i] / t->frames, t->peak[i]);
+            if (n < 0 || (size_t) n >= sizeof(line) - used) break;
+            used += (size_t) n;
+        }
+        WiiUDiag_stage("timing log");
+        bootLog(line);
+    }
+    memset(t, 0, sizeof(*t));
+}
+
+static void recordFrameTiming(WiiUFrameTiming* t, int32_t fromRoom,
+        int32_t toRoom, double target, const double* ms) {
+    if (t->frames && (t->fromRoom != fromRoom || t->toRoom != toRoom ||
+            t->target != target)) {
+        flushFrameTiming(t);
+    }
+    t->fromRoom = fromRoom;
+    t->toRoom = toRoom;
+    t->target = target;
+    ++t->frames;
+    if (ms[TIMING_WORK] > target) ++t->overBudget;
+    // Allow a little scheduler/sleep jitter before calling a frame slow.
+    if (ms[TIMING_TOTAL] > target + 2.0) ++t->slow;
+    for (unsigned i = 0; i < TIMING_COUNT; ++i) {
+        t->sum[i] += ms[i];
+        if (ms[i] > t->peak[i]) t->peak[i] = ms[i];
+    }
+    if (t->frames >= 120 || fromRoom != toRoom) flushFrameTiming(t);
 }
 
 static void clearAllInputState(WiiUInputState* inputState, RunnerKeyboardState* keyboard) {
@@ -300,7 +609,7 @@ static float getLoadingProgress(WiiULoadingState* state) {
     return progress;
 }
 
-static int loadingWorkerThreadMain(int argc, const char** argv) {
+static int loadingWorkerThreadMain(int argc, void* argv) {
     (void) argc;
     WiiULoadingState* state = (WiiULoadingState*) argv;
     if (state == NULL) return 1;
@@ -854,10 +1163,19 @@ int main(int argc, char* argv[]) {
     WiiULoadingState loadingState;
     memset(&loadingState, 0, sizeof(loadingState));
     OSThread loadingThread;
+    OSThread diagThread;
+    void* diagStack = NULL;
+    bool diagThreadStarted = false;
 
     WHBProcInit();
     openBootLog();
     bootLog("stage: after WHBProcInit");
+    // main=%p lets the addresses in a crash report be matched to the .elf.
+    WHBAddLogHandler(crashLogHandler);
+    char crashLine[96];
+    snprintf(crashLine, sizeof(crashLine), "stage: beta14 crash handler %s main=%p",
+        WHBInitCrashHandler() ? "installed" : "FAILED", (void*) main);
+    bootLog(crashLine);
 
     if (!WHBGfxInit()) {
         bootLog("stage: WHBGfxInit failed");
@@ -916,7 +1234,7 @@ int main(int argc, char* argv[]) {
             MEMFreeToDefaultHeap(loadingThreadStack);
             loadingThreadStack = NULL;
         }
-        loadingThreadResult = loadingWorkerThreadMain(0, (const char**) &loadingState);
+        loadingThreadResult = loadingWorkerThreadMain(0, &loadingState);
     }
 
     while (WHBProcIsRunning()) {
@@ -978,15 +1296,43 @@ int main(int argc, char* argv[]) {
     bootLog("stage: after Runner_initFirstRoom");
 
     OSTime lastFrameTime = OSGetTime();
+    OSTime previousTimingEnd = 0;
+    WiiUFrameTiming frameTiming = {0};
     uint32_t perfFrameCount = 0;
     double perfVmMs = 0.0;
     double perfRenderMs = 0.0;
     bool firstFrameTracePending = true;
     WiiUInputState inputState;
     memset(&inputState, 0, sizeof(inputState));
+    bootLog("stage: beta12 allocation probes and GPU wait diagnostics enabled");
     bootLog("stage: before main loop");
+    enum { DIAG_STACK_SIZE = 64 * 1024 };
+    if (gBootLogFd >= 0) {
+        diagStack = MEMAllocFromDefaultHeapEx(DIAG_STACK_SIZE, 16);
+        if (diagStack != NULL && OSCreateThread(&diagThread, diagWorkerMain, 0, NULL,
+                (uint8_t*) diagStack + DIAG_STACK_SIZE, DIAG_STACK_SIZE, 16,
+                OS_THREAD_ATTRIB_AFFINITY_ANY)) {
+            diagThreadStarted = true;
+            OSSetThreadName(&diagThread, "cinnamon-diag");
+            OSResumeThread(&diagThread);
+            bootLog("wiiu_watchdog: started");
+        } else {
+            bootLog("wiiu_watchdog: could not start");
+        }
+    }
+
+    bool audioHandlerLogged = false;
 
     while (WHBProcIsRunning()) {
+        if (!audioHandlerLogged) {
+            int audioHandler = __atomic_load_n(&gAudioCrashHandler, __ATOMIC_ACQUIRE);
+            if (audioHandler != 0) {
+                bootLog(audioHandler > 0 ? "stage: beta15 audio thread crash handler installed"
+                                         : "stage: beta15 audio thread crash handler FAILED");
+                audioHandlerLogged = true;
+            }
+        }
+
         if (runner == NULL) {
             bootLog("stage: runner null before main loop");
             break;
@@ -996,7 +1342,10 @@ int main(int argc, char* argv[]) {
             break;
         }
 
+        __atomic_store_n(&gDiagRoom, runner->currentRoomIndex, __ATOMIC_RELAXED);
+        WiiUDiag_stage("input");
         OSTime frameStartTime = OSGetTime();
+        int32_t timingFromRoom = runner->currentRoomIndex;
         bool desiredKeys[GML_KEY_COUNT];
         memset(desiredKeys, 0, sizeof(desiredKeys));
 
@@ -1050,8 +1399,11 @@ int main(int argc, char* argv[]) {
 
         OSTime vmStart = OSGetTime();
         if (firstFrameTracePending) bootLog("frame: before Runner_step");
+        WiiUDiag_stage("Runner_step");
         Runner_step(runner);
         if (firstFrameTracePending) bootLog("frame: after Runner_step");
+        __atomic_store_n(&gDiagRoom, runner->currentRoomIndex, __ATOMIC_RELAXED);
+        WiiUDiag_stage("after Runner_step");
         OSTime vmEnd = OSGetTime();
         perfVmMs += elapsedMs(vmStart, vmEnd);
 
@@ -1059,12 +1411,15 @@ int main(int argc, char* argv[]) {
         if (deltaTime < 0.0f) deltaTime = 0.0f;
         if (deltaTime > 0.1f) deltaTime = 0.1f;
 
+        OSTime audioStart = OSGetTime();
         if (runner->audioSystem != NULL) {
             if (firstFrameTracePending) bootLog("frame: before audio update");
+            WiiUDiag_stage("audio update");
             runner->audioSystem->vtable->update(runner->audioSystem, deltaTime);
             if (firstFrameTracePending) bootLog("frame: after audio update");
         }
 
+        OSTime audioEnd = OSGetTime();
         Gen8* gen8 = &dataWin->gen8;
         int32_t nativeGameW = (int32_t) gen8->defaultWindowWidth;
         int32_t nativeGameH = (int32_t) gen8->defaultWindowHeight;
@@ -1082,10 +1437,13 @@ int main(int argc, char* argv[]) {
         }
 
         if (firstFrameTracePending) bootLog("frame: before beginFrame");
+        WiiUDiag_stage("beginFrame");
         WiiURenderer_setClearColor((WiiURenderer*) renderer, runner->drawBackgroundColor ? runner->backgroundColor : 0x000000);
         renderer->vtable->beginFrame(renderer, gameW, gameH, gameW, gameH);
         if (firstFrameTracePending) bootLog("frame: after beginFrame");
 
+        OSTime drawStart = OSGetTime();
+        WiiUDiag_stage("draw views");
         Room* activeRoom = runner->currentRoom;
         bool viewsEnabled = (activeRoom->flags & 1) != 0;
         bool anyViewRendered = false;
@@ -1122,8 +1480,10 @@ int main(int argc, char* argv[]) {
             if (firstFrameTracePending) bootLog("frame: after Runner_draw");
         }
 
+        OSTime presentStart = OSGetTime();
         runner->viewCurrent = 0;
         if (firstFrameTracePending) bootLog("frame: before endFrame");
+        WiiUDiag_stage("endFrame");
         renderer->vtable->endFrame(renderer);
         if (firstFrameTracePending) bootLog("frame: after endFrame");
         OSTime renderEnd = OSGetTime();
@@ -1142,6 +1502,12 @@ int main(int argc, char* argv[]) {
             perfRenderMs = 0.0;
         }
 
+        uint32_t diagFrame = __atomic_add_fetch(&gDiagFrame, 1, __ATOMIC_RELEASE);
+        if (gBootLogFd >= 0 && (diagFrame == 1 || diagFrame % 300 == 0 ||
+                timingFromRoom != runner->currentRoomIndex)) {
+            diagMemorySnapshot(runner, (WiiURenderer*) renderer, diagFrame);
+        }
+        WiiUDiag_stage("frame sleep / next loop");
         OSTime frameEndTime = OSGetTime();
         double frameElapsedMs = elapsedMs(frameStartTime, frameEndTime);
         double targetFrameMs = 1000.0 / ((runner->currentRoom != NULL && runner->currentRoom->speed > 0)
@@ -1154,10 +1520,44 @@ int main(int argc, char* argv[]) {
         } else {
             lastFrameTime = frameEndTime;
         }
+
+        // Do not change the existing pacing or audio delta-time calculation.
+        OSTime timingEnd = OSGetTime();
+        if (gBootLogFd >= 0) {
+            double ms[TIMING_COUNT] = {0};
+            ms[TIMING_INPUT] = elapsedMs(frameStartTime, vmStart);
+            ms[TIMING_VM] = elapsedMs(vmStart, vmEnd);
+            ms[TIMING_AUDIO] = elapsedMs(audioStart, audioEnd);
+            ms[TIMING_BEGIN] = elapsedMs(renderStart, drawStart);
+            ms[TIMING_DRAW] = elapsedMs(drawStart, presentStart);
+            ms[TIMING_PRESENT] = elapsedMs(presentStart, renderEnd);
+            ms[TIMING_WORK] = frameElapsedMs;
+            ms[TIMING_OTHER] = frameElapsedMs - ms[TIMING_INPUT] - ms[TIMING_VM]
+                - ms[TIMING_AUDIO] - ms[TIMING_BEGIN] - ms[TIMING_DRAW]
+                - ms[TIMING_PRESENT];
+            if (ms[TIMING_OTHER] < 0.0) ms[TIMING_OTHER] = 0.0;
+            ms[TIMING_WAIT] = elapsedMs(frameEndTime, timingEnd);
+            ms[TIMING_TOTAL] = elapsedMs(frameStartTime, timingEnd);
+            // Includes previous diagnostic write and outer loop scheduling.
+            ms[TIMING_GAP] = previousTimingEnd
+                ? elapsedMs(previousTimingEnd, frameStartTime) : 0.0;
+            previousTimingEnd = timingEnd;
+            recordFrameTiming(&frameTiming, timingFromRoom, runner->currentRoomIndex,
+                targetFrameMs, ms);
+        }
     }
+    extern void Runner_flushDrawProfile(void);
+    Runner_flushDrawProfile();
+    flushFrameTiming(&frameTiming);
 
 
 shutdown:
+    __atomic_store_n(&gDiagStop, 1, __ATOMIC_RELEASE);
+    if (diagThreadStarted) {
+        int diagResult = 0;
+        OSJoinThread(&diagThread, &diagResult);
+    }
+    if (diagStack != NULL) MEMFreeToDefaultHeap(diagStack);
     bootLog("shutdown: begin");
 
     if (audio != NULL) {

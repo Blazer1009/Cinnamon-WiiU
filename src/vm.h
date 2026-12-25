@@ -118,6 +118,14 @@ typedef struct {
 // Forward declaration for Runner
 struct Runner;
 
+// Lookup hints only: never cache RValues or pointers into a movable hash map.
+// Each hit is checked against the current map length and key.
+enum { VM_ARRAY_LOOKUP_SLOTS = 1024, VM_SELF_LOOKUP_SLOTS = 512 };
+typedef struct {
+    uintptr_t mapIdentity;
+    ptrdiff_t index;
+} VMLookupHint;
+
 // ===[ VMContext - Holds all VM state ]===
 typedef struct VMContext {
     DataWin* dataWin;
@@ -147,6 +155,11 @@ typedef struct VMContext {
     int32_t scriptArgCount;   // Number of arguments passed
     // funcName -> codeIndex hash map (stb_ds)
     struct { char* key; int32_t value; }* funcMap;
+    // Per-VM immutable lookup caches; freed with the VM.
+    struct VMFunctionTarget* functionTargets;
+    int32_t* builtinVariableIds;
+    VMLookupHint arrayLookup[VM_ARRAY_LOOKUP_SLOTS];
+    VMLookupHint selfLookup[VM_SELF_LOOKUP_SLOTS];
     // varName -> varID hash map for global variables (stb_ds)
     struct { char* key; int32_t value; }* globalVarNameMap;
     // "codeName\tfuncName" -> true, for deduplicating unknown function warnings
@@ -178,6 +191,16 @@ typedef struct VMContext {
 // ===[ Public API ]===
 VMContext* VM_create(DataWin* dataWin);
 RValue VM_executeCode(VMContext* ctx, int32_t codeIndex);
+#ifdef __WIIU__
+void VM_drawDetailReset(void);
+void VM_drawDetailEnter(VMContext* ctx);
+void VM_drawDetailLeave(void);
+void VM_drawDetailReport(int32_t room, int32_t code, const char* name, void (*log)(const char*));
+#endif
+void VM_pinStackStrings(VMContext* ctx);
+// Beta 21: who changes Frisk's water state, and how often water sounds start.
+void VM_traceState(VMContext* ctx, const char* what, int32_t value);
+void VM_traceKeys(VMContext* ctx);
 RValue VM_callCodeIndex(VMContext* ctx, int32_t codeIndex, RValue* args, int32_t argCount);
 CodeLocals* VM_resolveCodeLocals(VMContext* ctx, const char* codeName);
 void VM_free(VMContext* ctx);

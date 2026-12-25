@@ -51,6 +51,19 @@ static void WiiURenderer_bootLog(const char* message) {
     WiiURenderer_platformBootLog(message);
 }
 
+extern void WiiUDiag_stage(const char* stage);
+extern void WiiUDiag_gpuWaitBegin(const char* stage);
+extern void WiiUDiag_gpuWaitEnd(bool success);
+
+// Preserve the existing synchronization policy. Record failures before reuse;
+// do not introduce another blocking wait or change renderer behavior yet.
+static void WiiURenderer_checkedDrawDone(const char* stage) {
+    WiiUDiag_gpuWaitBegin(stage);
+    bool success = GX2DrawDone() != FALSE;
+    WiiUDiag_gpuWaitEnd(success);
+    if (!success) WiiURenderer_bootLog("wiiu_gpu12: GX2DrawDone returned failure");
+}
+
 static void WiiURenderer_releaseTextureBlob(DataWin* dataWin, uint32_t index);
 static void WiiURenderer_emitVertex(WiiURenderer* renderer, WiiUVec2 clip, float u, float v, uint32_t color, float alpha);
 static void WiiURenderer_computeOutputLayout(WiiUPresentLayout* layout, uint32_t outputWidth, uint32_t outputHeight, uint32_t sourceWidth, uint32_t sourceHeight, bool preferIntegerScale);
@@ -62,6 +75,10 @@ static void WiiURenderer_computeIntegerBlitRect(uint32_t sourceWidth, uint32_t s
 
 static void* WiiURenderer_gpuAlloc(size_t alignment, size_t size) {
     void* ptr = MEMAllocFromDefaultHeapEx((uint32_t) size, (int32_t) alignment);
+    if (ptr == NULL) {
+        WiiUDiag_allocFailure("gpu heap", size);
+        WiiURenderer_bootLog("wiiu_gpu12: GPU allocation failed");
+    }
     requireMessage(ptr != NULL, "Wii U GPU allocation failed");
     return ptr;
 }
@@ -369,9 +386,17 @@ static void WiiURenderer_ensureVertexCapacity(WiiURenderer* renderer, uint32_t n
         GX2R_RESOURCE_USAGE_FORCE_MEM2;
     newVertexBuffer.elemSize = sizeof(WiiUBatchVertex);
     newVertexBuffer.elemCount = newCapacity;
-    requireMessage(GX2RCreateBuffer(&newVertexBuffer), "failed to create GX2R vertex buffer");
+    WiiUDiag_stage("renderer: create vertex buffer");
+    bool created = GX2RCreateBuffer(&newVertexBuffer) != FALSE;
+    if (!created) {
+        WiiUDiag_allocFailure("vertex buffer", (size_t) newCapacity * sizeof(WiiUBatchVertex));
+        WiiURenderer_bootLog("wiiu_gpu12: GX2RCreateBuffer failed");
+    }
+    requireMessage(created, "failed to create GX2R vertex buffer");
 
+    WiiUDiag_stage("renderer: lock new vertex buffer");
     WiiUBatchVertex* newVertices = (WiiUBatchVertex*) GX2RLockBufferEx(&newVertexBuffer, 0);
+    if (newVertices == NULL) WiiURenderer_bootLog("wiiu_gpu12: new vertex buffer lock failed");
     requireMessage(newVertices != NULL, "failed to access GX2R vertex buffer");
 
     if (renderer->batchVertices != NULL && renderer->batchVertexCount > 0) {
@@ -386,7 +411,9 @@ static void WiiURenderer_ensureVertexCapacity(WiiURenderer* renderer, uint32_t n
 
 static void WiiURenderer_mapVertexBuffer(WiiURenderer* renderer) {
     if (renderer->batchVertices == NULL && GX2RBufferExists(&renderer->batchVertexBuffer)) {
+        WiiUDiag_stage("renderer: lock existing vertex buffer");
         renderer->batchVertices = (WiiUBatchVertex*) GX2RLockBufferEx(&renderer->batchVertexBuffer, 0);
+        if (renderer->batchVertices == NULL) WiiURenderer_bootLog("wiiu_gpu12: existing vertex buffer lock failed");
         requireMessage(renderer->batchVertices != NULL, "failed to lock GX2R vertex buffer");
     }
 }
@@ -500,8 +527,9 @@ static void WiiURenderer_flushVerticesWithTexture(WiiURenderer* renderer, uint32
     GX2RSetAttributeBuffer(&renderer->batchVertexBuffer, 0, sizeof(WiiUBatchVertex), offsetof(WiiUBatchVertex, x));
     GX2RSetAttributeBuffer(&renderer->batchVertexBuffer, 1, sizeof(WiiUBatchVertex), offsetof(WiiUBatchVertex, u));
     GX2RSetAttributeBuffer(&renderer->batchVertexBuffer, 2, sizeof(WiiUBatchVertex), offsetof(WiiUBatchVertex, r));
+    WiiUDiag_stage("renderer: submit vertex batch");
     GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, vertexCount, 0, 1);
-    GX2DrawDone();
+    WiiURenderer_checkedDrawDone("renderer: vertex batch GPU wait");
 
     renderer->perfFlushCount++;
 }
@@ -754,7 +782,9 @@ static void WiiURenderer_renderCommandsToTarget(
         if (renderer->batchVertexCount > 0 &&
             (command->texturePageId != currentTexturePageId ||
              renderer->batchVertexCount + WIIU_VERTICES_PER_QUAD > renderer->batchVertexCapacity)) {
+            WiiUDiag_stage("renderer: scene vertex flush");
             WiiURenderer_flushVertices(renderer, renderer->batchVertexCount, currentTexturePageId);
+            renderer->perfSceneWaitCount++;
             renderer->batchVertexCount = 0;
         }
 
@@ -763,7 +793,9 @@ static void WiiURenderer_renderCommandsToTarget(
     }
 
     if (renderer->batchVertexCount > 0) {
+        WiiUDiag_stage("renderer: scene vertex flush");
         WiiURenderer_flushVertices(renderer, renderer->batchVertexCount, currentTexturePageId);
+        renderer->perfSceneWaitCount++;
         renderer->batchVertexCount = 0;
     }
 }
@@ -781,7 +813,7 @@ static void WiiURenderer_renderCommandsToSceneTarget(WiiURenderer* renderer) {
     };
 
     WiiURenderer_renderCommandsToTarget(renderer, targetWidth, targetHeight, &layout);
-    GX2DrawDone();
+    WiiURenderer_checkedDrawDone("renderer: scene GPU wait");
     GX2Invalidate(
         GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE,
         renderer->sceneTarget.colorBuffer.surface.image,
@@ -886,6 +918,7 @@ static void WiiURenderer_init(Renderer* base, DataWin* dataWin) {
 
     WiiURenderer_loadTexturePages(renderer, dataWin);
     WiiURenderer_bootLog("wiiu_renderer: gpu path ready");
+    WiiURenderer_bootLog("wiiu_renderer: beta10 synchronized scene batches restored");
     WiiURenderer_bootLog("wiiu_renderer: init end");
 }
 
@@ -1010,6 +1043,8 @@ static void WiiURenderer_endFrame(Renderer* base) {
         }
     }
 
+    OSTime sceneStart = 0;
+    OSTime sceneEnd = 0;
     OSTime tvStart = 0;
     OSTime tvEnd = 0;
     OSTime drcStart = 0;
@@ -1018,6 +1053,7 @@ static void WiiURenderer_endFrame(Renderer* base) {
     WiiUPresentLayout drcLayout = { 0 };
     GX2ContextState* tvContext = WHBGfxGetTVContextState();
 
+    WiiUDiag_stage("renderer: WHBGfxBeginRender");
     if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: before WHBGfxBeginRender");
     WHBGfxBeginRender();
     if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: after WHBGfxBeginRender");
@@ -1039,7 +1075,8 @@ static void WiiURenderer_endFrame(Renderer* base) {
         true
     );
 
-    tvStart = OSGetTime();
+    sceneStart = OSGetTime();
+    WiiUDiag_stage("renderer: WHBGfxBeginRenderTV");
     if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: before WHBGfxBeginRenderTV");
     WHBGfxBeginRenderTV();
     if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: after WHBGfxBeginRenderTV");
@@ -1066,6 +1103,8 @@ static void WiiURenderer_endFrame(Renderer* base) {
     }
     GX2SetColorBuffer(&renderer->sceneTarget.colorBuffer, GX2_RENDER_TARGET_0);
     WiiURenderer_renderCommandsToSceneTarget(renderer);
+    sceneEnd = OSGetTime();
+    tvStart = sceneEnd;
     GX2SetColorBuffer(tvScan, GX2_RENDER_TARGET_0);
     GX2SetViewport(0.0f, 0.0f, (float) tvScan->surface.width, (float) tvScan->surface.height, 0.0f, 1.0f);
     GX2SetScissor(0, 0, tvScan->surface.width, tvScan->surface.height);
@@ -1078,12 +1117,14 @@ static void WiiURenderer_endFrame(Renderer* base) {
         &tvLayout,
         &renderer->sceneTarget.presentTexture
     );
+    WiiUDiag_stage("renderer: WHBGfxFinishRenderTV");
     if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: before WHBGfxFinishRenderTV");
     WHBGfxFinishRenderTV();
     if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: after WHBGfxFinishRenderTV");
     tvEnd = OSGetTime();
 
     drcStart = OSGetTime();
+    WiiUDiag_stage("renderer: WHBGfxBeginRenderDRC");
     if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: before WHBGfxBeginRenderDRC");
     WHBGfxBeginRenderDRC();
     if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: after WHBGfxBeginRenderDRC");
@@ -1097,40 +1138,49 @@ static void WiiURenderer_endFrame(Renderer* base) {
         &drcLayout,
         &renderer->sceneTarget.presentTexture
     );
+    WiiUDiag_stage("renderer: WHBGfxFinishRenderDRC");
     if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: before WHBGfxFinishRenderDRC");
     WHBGfxFinishRenderDRC();
     if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: after WHBGfxFinishRenderDRC");
+    WiiUDiag_stage("renderer: GX2DrawDone");
     if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: before GX2DrawDone");
-    GX2DrawDone();
+    WiiURenderer_checkedDrawDone("renderer: final GPU wait");
     if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: after GX2DrawDone");
     drcEnd = OSGetTime();
+    WiiUDiag_stage("renderer: WHBGfxFinishRender");
     if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: before WHBGfxFinishRender");
     WHBGfxFinishRender();
+    OSTime finishEnd = OSGetTime();
     if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: after WHBGfxFinishRender");
 
-    renderer->perfSceneMs += 0.0;
+    renderer->perfSceneMs += WiiURenderer_elapsedMs(sceneStart, sceneEnd);
+    renderer->perfFinishMs += WiiURenderer_elapsedMs(drcEnd, finishEnd);
     renderer->perfRenderTvMs += WiiURenderer_elapsedMs(tvStart, tvEnd);
     renderer->perfRenderDrcMs += WiiURenderer_elapsedMs(drcStart, drcEnd);
     renderer->perfQuadCount += renderer->queuedQuadCount;
     renderer->perfFrameCount++;
 
     if (renderer->perfFrameCount >= 60) {
-        char perfBuffer[256];
+        char perfBuffer[320];
         snprintf(
             perfBuffer,
             sizeof(perfBuffer),
-            "wiiu_renderer: avg over %u frames scene=%.2fms tv=%.2fms drc=%.2fms total=%.2fms quads=%u flush=%u",
+            "wiiu_renderer: avg over %u frames scene=%.2fms tv=%.2fms drc=%.2fms finish=%.2fms total=%.2fms quads=%u flush=%u scene_waits=%.2f",
             renderer->perfFrameCount,
             renderer->perfSceneMs / (double) renderer->perfFrameCount,
             renderer->perfRenderTvMs / (double) renderer->perfFrameCount,
             renderer->perfRenderDrcMs / (double) renderer->perfFrameCount,
-            (renderer->perfSceneMs + renderer->perfRenderTvMs + renderer->perfRenderDrcMs) / (double) renderer->perfFrameCount,
+            renderer->perfFinishMs / (double) renderer->perfFrameCount,
+            (renderer->perfSceneMs + renderer->perfRenderTvMs + renderer->perfRenderDrcMs + renderer->perfFinishMs) / (double) renderer->perfFrameCount,
             renderer->perfQuadCount / renderer->perfFrameCount,
-            renderer->perfFlushCount / renderer->perfFrameCount
+            renderer->perfFlushCount / renderer->perfFrameCount,
+            renderer->perfSceneWaitCount / (double)renderer->perfFrameCount
         );
         WiiURenderer_bootLog(perfBuffer);
         renderer->perfFrameCount = 0;
         renderer->perfSceneMs = 0.0;
+        renderer->perfFinishMs = 0.0;
+        renderer->perfSceneWaitCount = 0;
         renderer->perfRenderTvMs = 0.0;
         renderer->perfRenderDrcMs = 0.0;
         renderer->perfFlushCount = 0;

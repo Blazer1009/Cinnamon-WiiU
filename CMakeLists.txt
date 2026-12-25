@@ -64,6 +64,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "CafeOS")
     )
 
     target_link_libraries(Cinnamon PRIVATE SDL2::SDL2)
+    target_compile_options(Cinnamon PRIVATE -g)
 
     wut_create_rpx(Cinnamon)
 

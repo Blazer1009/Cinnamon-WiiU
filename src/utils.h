@@ -70,10 +70,19 @@ static void logMemUse(const char* tag)
   #define LOG_MEM_USE(action) ((void)0)
 #endif
 
+// Failure-only diagnostics: no allocations or SD access on the calling thread.
+#ifdef __WIIU__
+void WiiUDiag_allocFailure(const char* kind, size_t bytes);
+#define DIAG_ALLOC_FAILURE(kind, bytes) WiiUDiag_allocFailure(kind, bytes)
+#else
+#define DIAG_ALLOC_FAILURE(kind, bytes) ((void)0)
+#endif
+
 // Safe allocation macros - check for nullptr and abort with file/line info
 #define safeMalloc(size) ({ \
     void* _ptr = malloc(size); \
     if (_ptr == nullptr) { \
+        DIAG_ALLOC_FAILURE("malloc", (size_t)(size)); \
         fprintf(stderr, "FATAL: malloc(%zu) failed at %s:%d\n", (size_t)(size), __FILE__, __LINE__); \
         abort(); \
     } \
@@ -84,6 +93,7 @@ static void logMemUse(const char* tag)
 #define safeCalloc(count, size) ({ \
     void* _ptr = calloc(count, size); \
     if (_ptr == nullptr) { \
+        DIAG_ALLOC_FAILURE("calloc", (size_t)(count) * (size_t)(size)); \
         fprintf(stderr, "FATAL: calloc(%zu, %zu) failed at %s:%d\n", (size_t)(count), (size_t)(size), __FILE__, __LINE__); \
         abort(); \
     } \
@@ -95,6 +105,7 @@ static void logMemUse(const char* tag)
     size_t oldSize = sizeof(ptr); \
     void* _ptr = realloc(ptr, size); \
     if (_ptr == nullptr) { \
+        DIAG_ALLOC_FAILURE("realloc", (size_t)(size)); \
         fprintf(stderr, "FATAL: realloc(%zu) failed at %s:%d\n", (size_t)(size), __FILE__, __LINE__); \
         abort(); \
     } \
@@ -104,6 +115,7 @@ static void logMemUse(const char* tag)
 #define safeMemalign(alignment, size) ({ \
     void* _ptr = memalign(alignment, size); \
     if (_ptr == nullptr) { \
+        DIAG_ALLOC_FAILURE("memalign", (size_t)(size)); \
         fprintf(stderr, "FATAL: memalign(%zu, %zu) failed at %s:%d\n", (size_t)(alignment), (size_t)(size), __FILE__, __LINE__); \
         abort(); \
     } \
@@ -113,6 +125,7 @@ static void logMemUse(const char* tag)
 #define safeStrdup(str) ({ \
     char* _ptr = strdup(str); \
     if (_ptr == nullptr) { \
+        DIAG_ALLOC_FAILURE("strdup", 0); \
         fprintf(stderr, "FATAL: strdup() failed at %s:%d\n", __FILE__, __LINE__); \
         abort(); \
     } \

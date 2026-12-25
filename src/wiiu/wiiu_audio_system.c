@@ -6,12 +6,15 @@
 #include <SDL2/SDL.h>
 
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "../../vendor/stb/vorbis/stb_vorbis.c"
 
 static void WiiUAudio_bootLog(const char* message);
+extern void WiiUDiag_audioStage(const char* stage);
+enum { WIIU_STREAM_DECODE_BUDGET = 16, WIIU_STREAM_MAX_FRAMES = 65536 };
 static bool WiiUAudio_decodeSoundData(WiiUAudioSystem* wiiu, const uint8_t* data, size_t dataSize, WiiUDecodedSound* out);
 
 __attribute__((weak)) void WiiUAudio_platformBootLog(const char* message) {
@@ -64,21 +67,16 @@ static bool WiiUAudio_shouldStreamSound(const Sound* sound) {
     return strncmp(sound->file, "mus_", 4) == 0;
 }
 
-static bool WiiUAudio_ensureStreamScratch(WiiUAudioSystem* wiiu, uint32_t sampleCount) {
-    if (wiiu->streamScratchSamples < sampleCount) {
-        free(wiiu->streamScratch);
-        wiiu->streamScratch = safeMalloc((size_t) sampleCount * sizeof(float));
-        wiiu->streamScratchSamples = sampleCount;
-    }
-    return wiiu->streamScratch != NULL;
-}
-
 static bool WiiUAudio_ensureStreamMixCapacity(WiiUSoundInstance* inst, uint32_t frameCapacity, uint32_t channelCount) {
+    if (frameCapacity > WIIU_STREAM_MAX_FRAMES || channelCount == 0 || channelCount > 8) return false;
     if (inst->streamMixCapacity >= frameCapacity) return true;
     uint32_t newCapacity = inst->streamMixCapacity > 0 ? inst->streamMixCapacity : 1024;
     while (newCapacity < frameCapacity) newCapacity *= 2;
     float* newBuffer = realloc(inst->streamMixBuffer, (size_t) newCapacity * (size_t) channelCount * sizeof(float));
-    if (newBuffer == NULL) return false;
+    if (newBuffer == NULL) {
+        WiiUDiag_allocFailure("audio stream mix", (size_t) newCapacity * channelCount * sizeof(float));
+        return false;
+    }
     inst->streamMixBuffer = newBuffer;
     inst->streamMixCapacity = newCapacity;
     return true;
@@ -157,10 +155,22 @@ static bool WiiUAudio_tryOpenMusicStream(WiiUAudioSystem* wiiu, const Sound* sou
     return false;
 }
 
-static void WiiUAudio_fillMusicStream(WiiUSoundInstance* inst, uint32_t neededBytes) {
-    if (!inst->streaming || inst->audioStream == NULL || inst->vorbisStream == NULL) return;
-
-    while ((uint32_t) SDL_AudioStreamAvailable(inst->audioStream) < neededBytes) {
+// Called by the mixer. Never retry a failing/empty looping stream indefinitely.
+// A per-callback budget also bounds work for short loops and slow conversions.
+static void WiiUAudio_fillMusicStream(WiiUAudioSystem* wiiu, WiiUSoundInstance* inst,
+        uint32_t neededBytes, unsigned* budget) {
+    if (!inst->streaming || inst->streamEof || inst->audioStream == NULL || inst->vorbisStream == NULL) return;
+    bool justRewound = false;
+    while (*budget > 0) {
+        int available = SDL_AudioStreamAvailable(inst->audioStream);
+        if (available < 0) {
+            ++wiiu->streamFaults;
+            inst->streamEof = true;
+            return;
+        }
+        if ((uint32_t) available >= neededBytes) return;
+        --*budget;
+        WiiUDiag_audioStage("stream decode");
         int decodedFrames = stb_vorbis_get_samples_float_interleaved(
             inst->vorbisStream,
             inst->streamSourceChannels,
@@ -168,20 +178,27 @@ static void WiiUAudio_fillMusicStream(WiiUSoundInstance* inst, uint32_t neededBy
             (int) (inst->streamDecodeFrames * (uint32_t) inst->streamSourceChannels)
         );
         if (decodedFrames <= 0) {
-            if (inst->loop) {
-                stb_vorbis_seek_start(inst->vorbisStream);
-                continue;
+            if (inst->loop && !justRewound) {
+                WiiUDiag_audioStage("stream rewind");
+                if (stb_vorbis_seek_start(inst->vorbisStream)) {
+                    justRewound = true;
+                    continue;
+                }
             }
+            if (inst->loop) ++wiiu->streamFaults;
             inst->streamEof = true;
-            SDL_AudioStreamFlush(inst->audioStream);
-            break;
+            if (SDL_AudioStreamFlush(inst->audioStream) < 0) ++wiiu->streamFaults;
+            return;
         }
+        justRewound = false;
 
-        SDL_AudioStreamPut(
-            inst->audioStream,
-            inst->streamDecodeBuffer,
-            decodedFrames * inst->streamSourceChannels * (int) sizeof(float)
-        );
+        WiiUDiag_audioStage("stream convert");
+        if (SDL_AudioStreamPut(inst->audioStream, inst->streamDecodeBuffer,
+                decodedFrames * inst->streamSourceChannels * (int) sizeof(float)) < 0) {
+            ++wiiu->streamFaults;
+            inst->streamEof = true;
+            return;
+        }
     }
 }
 
@@ -343,6 +360,15 @@ static bool WiiUAudio_decodeWav(WiiUAudioSystem* wiiu, const uint8_t* encodedDat
     }
 
     bool ok = WiiUAudio_convertPcmS16ToDevice(wiiu, interleaved, frameCount, channels, sampleRate, out);
+    if (ok) {
+        // Beta 21: source format and length before and after conversion.
+        char info[192];
+        snprintf(info, sizeof(info), "wiiu_audio: wav %uch %uHz %ubit seconds=%.3f converted_seconds=%.3f",
+            (unsigned) channels, (unsigned) sampleRate, (unsigned) bitsPerSample,
+            (double) frameCount / sampleRate,
+            (double) out->sampleCount / out->channels / out->sampleRate);
+        WiiUAudio_bootLog(info);
+    }
     free(interleaved);
     return ok;
 }
@@ -354,17 +380,20 @@ static bool WiiUAudio_decodeSoundData(WiiUAudioSystem* wiiu, const uint8_t* data
     return false;
 }
 
+extern void WiiUDiag_audioEnter(void);
+extern void WiiUDiag_audioFinish(void);
+
 static void WiiUAudio_callback(void* userdata, Uint8* stream, int len) {
+    WiiUDiag_audioEnter();
     WiiUAudioSystem* wiiu = (WiiUAudioSystem*) userdata;
-    uint32_t sampleCount = (uint32_t) (len / (int) sizeof(float));
-
-    if (wiiu->mixBufferSamples < sampleCount) {
-        free(wiiu->mixBuffer);
-        wiiu->mixBuffer = safeMalloc((size_t) sampleCount * sizeof(float));
-        wiiu->mixBufferSamples = sampleCount;
+    if (stream == NULL || len <= 0) {
+        WiiUDiag_audioFinish();
+        return;
     }
-
-    memset(wiiu->mixBuffer, 0, (size_t) sampleCount * sizeof(float));
+    uint32_t sampleCount = (uint32_t) (len / (int) sizeof(float));
+    float* out = (float*) stream;
+    memset(stream, 0, (size_t) len);
+    WiiUDiag_audioStage("mix");
 
     repeat(MAX_WIIU_SOUND_INSTANCES, i) {
         WiiUSoundInstance* inst = &wiiu->instances[i];
@@ -372,22 +401,50 @@ static void WiiUAudio_callback(void* userdata, Uint8* stream, int len) {
 
         float gain = inst->currentGain * inst->sondVolume * wiiu->masterGain;
         double step = (double) inst->pitch * (double) inst->sondPitch;
-        if (step <= 0.0) step = 1.0;
+        if (!isfinite(step) || step <= 0.0) step = 1.0;
+        // Guard float-to-integer conversions and bounded stream allocation.
+        if (step > 16.0) step = 16.0;
+        if (!isfinite(inst->position) || inst->position < 0.0 || inst->position > (double) UINT32_MAX - 16.0)
+            inst->position = 0.0;
 
         if (inst->streaming) {
             gain = WiiUAudio_clampStreamGain(gain);
             uint32_t channelCount = (uint32_t) (wiiu->audioSpec.channels > 0 ? wiiu->audioSpec.channels : 2);
             uint32_t outFrames = sampleCount / channelCount;
-            uint32_t neededFrames = (uint32_t) (outFrames * step) + 4;
-            if (!WiiUAudio_ensureStreamMixCapacity(inst, inst->streamMixFrames + neededFrames, channelCount)) continue;
+            double required = outFrames * step + 4.0;
+            if (required > WIIU_STREAM_MAX_FRAMES ||
+                inst->streamMixFrames > WIIU_STREAM_MAX_FRAMES - (uint32_t) required) {
+                ++wiiu->streamFaults;
+                WiiUAudio_resetInstance(inst);
+                continue;
+            }
+            uint32_t neededFrames = (uint32_t) required;
+            if (!WiiUAudio_ensureStreamMixCapacity(inst, inst->streamMixFrames + neededFrames, channelCount)) {
+                ++wiiu->streamFaults;
+                WiiUAudio_resetInstance(inst);
+                continue;
+            }
 
+            unsigned budget = WIIU_STREAM_DECODE_BUDGET;
             uint32_t wantedFrames = neededFrames;
             while (inst->streamMixFrames < wantedFrames) {
                 uint32_t missingFrames = wantedFrames - inst->streamMixFrames;
                 uint32_t missingBytes = missingFrames * channelCount * (uint32_t) sizeof(float);
-                WiiUAudio_fillMusicStream(inst, missingBytes);
+                WiiUDiag_audioStage("stream read");  // reads the OGG from SD
+                WiiUAudio_fillMusicStream(wiiu, inst, missingBytes, &budget);
+                WiiUDiag_audioStage("mix");
                 int availBytes = SDL_AudioStreamAvailable(inst->audioStream);
-                if (availBytes <= 0) break;
+                if (availBytes < 0) {
+                    if (!inst->streamEof) ++wiiu->streamFaults;
+                    WiiUAudio_resetInstance(inst);
+                    break;
+                }
+                if (availBytes == 0) break;
+                if ((uint32_t) availBytes % (channelCount * sizeof(float)) != 0) {
+                    ++wiiu->streamFaults;
+                    WiiUAudio_resetInstance(inst);
+                    break;
+                }
                 uint32_t freeFrames = inst->streamMixCapacity - inst->streamMixFrames;
                 uint32_t pullFrames = (uint32_t) availBytes / (channelCount * (uint32_t) sizeof(float));
                 if (pullFrames > freeFrames) pullFrames = freeFrames;
@@ -397,10 +454,19 @@ static void WiiUAudio_callback(void* userdata, Uint8* stream, int len) {
                     inst->streamMixBuffer + ((size_t) inst->streamMixFrames * channelCount),
                     (int) (pullFrames * channelCount * (uint32_t) sizeof(float))
                 );
-                if (gotBytes <= 0) break;
+                if (gotBytes < 0 || (uint32_t) gotBytes % (channelCount * sizeof(float)) != 0 ||
+                    (uint32_t) gotBytes > pullFrames * channelCount * sizeof(float)) {
+                    ++wiiu->streamFaults;
+                    WiiUAudio_resetInstance(inst);
+                    break;
+                }
+                if (gotBytes == 0) break;
                 inst->streamMixFrames += (uint32_t) gotBytes / (channelCount * (uint32_t) sizeof(float));
             }
 
+            if (!inst->active) continue;
+            if (budget == 0 && inst->streamMixFrames < wantedFrames) ++wiiu->streamBudgetHits;
+            WiiUDiag_audioStage("stream mix");
             uint32_t mixedFrames = 0;
             for (uint32_t outFrame = 0; outFrame < outFrames; outFrame++) {
                 double position = inst->position;
@@ -425,7 +491,7 @@ static void WiiUAudio_callback(void* userdata, Uint8* stream, int len) {
                     float s0 = inst->streamMixBuffer[srcBase0 + ch];
                     float s1 = inst->streamMixBuffer[srcBase1 + ch];
                     float sample = s0 + (s1 - s0) * frac;
-                    wiiu->mixBuffer[outBase + ch] += sample * gain;
+                    out[outBase + ch] += sample * gain;
                 }
                 inst->position = position + step;
                 mixedFrames = outFrame + 1;
@@ -486,16 +552,17 @@ static void WiiUAudio_callback(void* userdata, Uint8* stream, int len) {
                 float s0 = decoded->samples[srcBase0 + ch];
                 float s1 = decoded->samples[srcBase1 + ch];
                 float sample = s0 + (s1 - s0) * frac;
-                wiiu->mixBuffer[outPos + ch] += sample * gain;
+                out[outPos + ch] += sample * gain;
             }
             inst->position = position + step;
         }
     }
 
-    float* out = (float*) stream;
+    WiiUDiag_audioStage("clip");
     repeat(sampleCount, i) {
-        out[i] = WiiUAudio_clampSample(wiiu->mixBuffer[i]);
+        out[i] = WiiUAudio_clampSample(out[i]);
     }
+    WiiUDiag_audioFinish();
 }
 
 static bool WiiUAudio_decodeSound(WiiUAudioSystem* wiiu, Sound* sound, WiiUDecodedSound* out) {
@@ -599,8 +666,8 @@ static bool WiiUAudio_decodeSound(WiiUAudioSystem* wiiu, Sound* sound, WiiUDecod
 }
 
 static WiiUSoundInstance* WiiUAudio_findInstanceById(WiiUAudioSystem* wiiu, int32_t instanceId) {
-    int32_t slotIndex = instanceId - WIIU_SOUND_INSTANCE_ID_BASE;
-    if (slotIndex < 0 || slotIndex >= MAX_WIIU_SOUND_INSTANCES) return NULL;
+    if (instanceId < WIIU_SOUND_INSTANCE_ID_BASE) return NULL;
+    int32_t slotIndex = (instanceId - WIIU_SOUND_INSTANCE_ID_BASE) % MAX_WIIU_SOUND_INSTANCES;
     WiiUSoundInstance* inst = &wiiu->instances[slotIndex];
     if (!inst->active || inst->instanceId != instanceId) return NULL;
     return inst;
@@ -703,9 +770,42 @@ static void WiiUAudioSystem_destroy(AudioSystem* audio) {
     free(audio);
 }
 
+// Beta 20: name every live voice, so a sound that keeps playing can be identified.
+// Logs when the set of voices changes (checked twice a second) and every ~10 s.
+static void WiiUAudio_logVoices(WiiUAudioSystem* wiiu) {
+    static uint32_t ticks, lastSignature;
+    if (++ticks % 15 != 0) return;
+
+    char line[768];
+    int used = snprintf(line, sizeof(line), "wiiu_voices:");
+    uint32_t signature = 2166136261u;
+    DataWin* dw = wiiu->base.dataWin;
+
+    SDL_LockAudioDevice(wiiu->deviceId);
+    repeat(MAX_WIIU_SOUND_INSTANCES, i) {
+        WiiUSoundInstance* inst = &wiiu->instances[i];
+        if (!inst->active) continue;
+        signature = (signature ^ (uint32_t) inst->instanceId) * 16777619u;
+        signature = (signature ^ (uint32_t) inst->paused) * 16777619u;
+        if (used < 0 || (size_t) used >= sizeof(line)) continue;
+        const char* name = (uint32_t) inst->soundIndex < dw->sond.count ? dw->sond.sounds[inst->soundIndex].name : NULL;
+        used += snprintf(line + used, sizeof(line) - (size_t) used, " [%d]%s%s%s%s vol=%.2f pitch=%.2f",
+            (int) i, name != NULL ? name : "?", inst->loop ? " loop" : "",
+            inst->streaming ? " stream" : "", inst->paused ? " paused" : "",
+            (double) (inst->currentGain * inst->sondVolume * wiiu->masterGain),
+            (double) (inst->pitch * inst->sondPitch));
+    }
+    SDL_UnlockAudioDevice(wiiu->deviceId);
+
+    if (signature == lastSignature && ticks % 300 != 0) return;
+    lastSignature = signature;
+    WiiUAudio_bootLog(line);
+}
+
 static void WiiUAudioSystem_update(AudioSystem* audio, float deltaTime) {
     WiiUAudioSystem* wiiu = (WiiUAudioSystem*) audio;
     if (wiiu->deviceId == 0) return;
+    WiiUAudio_logVoices(wiiu);
 
     SDL_LockAudioDevice(wiiu->deviceId);
     repeat(MAX_WIIU_SOUND_INSTANCES, i) {
@@ -723,6 +823,47 @@ static void WiiUAudioSystem_update(AudioSystem* audio, float deltaTime) {
             }
         }
     }
+    // Sample retained audio memory periodically; no allocations or logging in the callback.
+    if (++wiiu->debugUpdateCounter >= 300) {
+        wiiu->debugUpdateCounter = 0;
+        uint64_t decodedBytes = 0;
+        uint64_t rawBytes = 0;
+        uint64_t streamBytes = 0;
+        uint32_t decodedCount = 0;
+        uint32_t activeCount = 0;
+        DataWin* dw = wiiu->base.dataWin;
+        repeat(dw->sond.count, i) {
+            if (wiiu->decodedSounds[i].samples != NULL) {
+                decodedCount++;
+                decodedBytes += (uint64_t) wiiu->decodedSounds[i].sampleCount * sizeof(float);
+            }
+        }
+        repeat(dw->audo.count, i) {
+            if (dw->audo.entries[i].data != NULL) rawBytes += dw->audo.entries[i].dataSize;
+        }
+        repeat(MAX_WIIU_SOUND_INSTANCES, i) {
+            WiiUSoundInstance* inst = &wiiu->instances[i];
+            if (inst->active) activeCount++;
+            if (inst->streamDecodeBuffer != NULL) {
+                streamBytes += (uint64_t) inst->streamDecodeFrames * inst->streamSourceChannels * sizeof(float);
+            }
+            if (inst->streamMixBuffer != NULL) {
+                streamBytes += (uint64_t) inst->streamMixCapacity * wiiu->audioSpec.channels * sizeof(float);
+            }
+        }
+        uint32_t streamFaults = wiiu->streamFaults;
+        uint32_t streamBudgetHits = wiiu->streamBudgetHits;
+        SDL_UnlockAudioDevice(wiiu->deviceId);
+
+        char buffer[320];
+        snprintf(buffer, sizeof(buffer),
+            "wiiu_audio: mem decoded_count=%u decoded_bytes=%llu raw_bytes=%llu active=%u stream_buffer_bytes=%llu stream_faults=%u budget_hits=%u",
+            (unsigned) decodedCount, (unsigned long long) decodedBytes,
+            (unsigned long long) rawBytes, (unsigned) activeCount, (unsigned long long) streamBytes,
+            (unsigned) streamFaults, (unsigned) streamBudgetHits);
+        WiiUAudio_bootLog(buffer);
+        return;
+    }
     SDL_UnlockAudioDevice(wiiu->deviceId);
 }
 
@@ -739,47 +880,76 @@ static int32_t WiiUAudioSystem_playSound(AudioSystem* audio, int32_t soundIndex,
         return -1;
     }
 
+    // Game thread is the sole creator of decoded cache entries. Prepare all
+    // resources locally while the SDL callback continues mixing other sounds.
+    Sound* sound = &dw->sond.sounds[soundIndex];
+    WiiUSoundInstance prepared = {0};
+    prepared.loop = loop;
+    prepared.soundIndex = soundIndex;
+    prepared.priority = priority;
+    prepared.currentGain = 1.0f;
+    prepared.targetGain = 1.0f;
+    prepared.startGain = 1.0f;
+    prepared.pitch = 1.0f;
+    prepared.sondVolume = sound->volume;
+    prepared.sondPitch = sound->pitch <= 0.0f ? 1.0f : sound->pitch;
+
+    WiiUDecodedSound decodedNew = {0};
+    WiiUDecodedSound* decoded = &wiiu->decodedSounds[soundIndex];
+    // Log only music starts and first-time loads, so text blips don't flood the SD card.
+    bool traced = WiiUAudio_shouldStreamSound(sound) || !decoded->loaded;
+    if (traced) {
+        snprintf(buffer, sizeof(buffer), "wiiu_audio: beta16 load begin sound=%d loop=%d file=%.96s",
+            soundIndex, (int) loop, sound->file != NULL ? sound->file : "<null>");
+        WiiUAudio_bootLog(buffer);
+    }
+    if (!WiiUAudio_tryOpenMusicStream(wiiu, sound, &prepared)) {
+        if (!decoded->loaded && !WiiUAudio_decodeSound(wiiu, sound, &decodedNew)) {
+            WiiUAudio_resetInstance(&prepared);
+            free(decodedNew.samples);
+            WiiUAudio_bootLog("wiiu_audio: resolveDecodedSound failed");
+            return -1;
+        }
+        prepared.decoded = decoded;
+    } else {
+        // Allocate the usual stream queue before making the stream audible.
+        uint32_t frames = (uint32_t) wiiu->audioSpec.samples + 4;
+        if (!WiiUAudio_ensureStreamMixCapacity(&prepared, frames, wiiu->audioSpec.channels)) {
+            WiiUAudio_resetInstance(&prepared);
+            return -1;
+        }
+    }
+
+    if (traced) WiiUAudio_bootLog("wiiu_audio: beta16 load done, waiting for audio lock");
+    SDL_LockAudioDevice(wiiu->deviceId);
     WiiUSoundInstance* slot = WiiUAudio_findFreeSlot(wiiu);
     if (slot == NULL) {
+        SDL_UnlockAudioDevice(wiiu->deviceId);
+        WiiUAudio_resetInstance(&prepared);
+        free(decodedNew.samples);
         WiiUAudio_bootLog("wiiu_audio: no free slot");
         return -1;
     }
 
-    Sound* sound = &dw->sond.sounds[soundIndex];
-
-    SDL_LockAudioDevice(wiiu->deviceId);
+    if (decodedNew.loaded) *decoded = decodedNew;
     WiiUAudio_resetInstance(slot);
-    slot->active = true;
-    slot->loop = loop;
-    slot->soundIndex = soundIndex;
-    slot->instanceId = WIIU_SOUND_INSTANCE_ID_BASE + (int32_t) (slot - wiiu->instances);
-    slot->priority = priority;
-    slot->position = 0.0;
-    slot->currentGain = 1.0f;
-    slot->targetGain = 1.0f;
-    slot->startGain = 1.0f;
-    slot->pitch = 1.0f;
-    slot->sondVolume = sound->volume;
-    slot->sondPitch = sound->pitch <= 0.0f ? 1.0f : sound->pitch;
-
-    bool streamOk = WiiUAudio_tryOpenMusicStream(wiiu, sound, slot);
-    if (!streamOk) {
-        WiiUDecodedSound* decoded = &wiiu->decodedSounds[soundIndex];
-        if (!decoded->loaded) {
-            if (!WiiUAudio_decodeSound(wiiu, sound, decoded)) {
-                SDL_UnlockAudioDevice(wiiu->deviceId);
-                WiiUAudio_resetInstance(slot);
-                WiiUAudio_bootLog("wiiu_audio: resolveDecodedSound failed");
-                return -1;
-            }
-        }
-        slot->decoded = decoded;
-    }
+    prepared.active = true;
+    // Never hand out the same handle twice in a row for a slot: a script holding
+    // a finished sound's handle must not stop or query the sound that replaced it.
+    wiiu->nextInstanceCounter = (wiiu->nextInstanceCounter + 1) % 1000000;
+    prepared.instanceId = WIIU_SOUND_INSTANCE_ID_BASE +
+        wiiu->nextInstanceCounter * MAX_WIIU_SOUND_INSTANCES + (int32_t) (slot - wiiu->instances);
+    *slot = prepared; // ownership moves to the live slot while callback is locked
+    int32_t instanceId = slot->instanceId;
     SDL_UnlockAudioDevice(wiiu->deviceId);
+    if (traced) {
+        snprintf(buffer, sizeof(buffer), "wiiu_audio: beta16 started sound=%d instance=%d", soundIndex, instanceId);
+        WiiUAudio_bootLog(buffer);
+    }
 
-    snprintf(buffer, sizeof(buffer), "wiiu_audio: playSound end sound=%d instance=%d", soundIndex, slot->instanceId);
+    snprintf(buffer, sizeof(buffer), "wiiu_audio: playSound end sound=%d instance=%d", soundIndex, instanceId);
     WiiUAudio_bootLog(buffer);
-    return slot->instanceId;
+    return instanceId;
 }
 
 static void WiiUAudioSystem_stopSound(AudioSystem* audio, int32_t soundOrInstance) {
@@ -809,18 +979,24 @@ static void WiiUAudioSystem_stopAll(AudioSystem* audio) {
 
 static bool WiiUAudioSystem_isPlaying(AudioSystem* audio, int32_t soundOrInstance) {
     WiiUAudioSystem* wiiu = (WiiUAudioSystem*) audio;
+    if (wiiu->deviceId == 0) return false;
+    bool playing = false;
+    SDL_LockAudioDevice(wiiu->deviceId);
     if (soundOrInstance >= WIIU_SOUND_INSTANCE_ID_BASE) {
         WiiUSoundInstance* inst = WiiUAudio_findInstanceById(wiiu, soundOrInstance);
-        return inst != NULL && inst->active && !inst->paused;
+        playing = inst != NULL && inst->active && !inst->paused;
+    } else {
+        repeat(MAX_WIIU_SOUND_INSTANCES, i) {
+            WiiUSoundInstance* inst = &wiiu->instances[i];
+            if (inst->active && !inst->paused && inst->soundIndex == soundOrInstance) {
+                playing = true;
+                break;
+            }
+        }
     }
-
-    repeat(MAX_WIIU_SOUND_INSTANCES, i) {
-        WiiUSoundInstance* inst = &wiiu->instances[i];
-        if (inst->active && !inst->paused && inst->soundIndex == soundOrInstance) return true;
-    }
-    return false;
+    SDL_UnlockAudioDevice(wiiu->deviceId);
+    return playing;
 }
-
 static void WiiUAudioSystem_pauseSound(AudioSystem* audio, int32_t soundOrInstance) {
     WiiUAudioSystem* wiiu = (WiiUAudioSystem*) audio;
     if (wiiu->deviceId == 0) return;
@@ -912,17 +1088,24 @@ static void WiiUAudioSystem_setSoundGain(AudioSystem* audio, int32_t soundOrInst
 
 static float WiiUAudioSystem_getSoundGain(AudioSystem* audio, int32_t soundOrInstance) {
     WiiUAudioSystem* wiiu = (WiiUAudioSystem*) audio;
+    float result = 0.0f;
+    if (wiiu->deviceId == 0) return result;
+    SDL_LockAudioDevice(wiiu->deviceId);
     if (soundOrInstance >= WIIU_SOUND_INSTANCE_ID_BASE) {
         WiiUSoundInstance* inst = WiiUAudio_findInstanceById(wiiu, soundOrInstance);
-        return inst != NULL ? inst->currentGain : 0.0f;
+        if (inst != NULL) result = inst->currentGain;
+    } else {
+        repeat(MAX_WIIU_SOUND_INSTANCES, i) {
+            WiiUSoundInstance* inst = &wiiu->instances[i];
+            if (inst->active && inst->soundIndex == soundOrInstance) {
+                result = inst->currentGain;
+                break;
+            }
+        }
     }
-    repeat(MAX_WIIU_SOUND_INSTANCES, i) {
-        WiiUSoundInstance* inst = &wiiu->instances[i];
-        if (inst->active && inst->soundIndex == soundOrInstance) return inst->currentGain;
-    }
-    return 0.0f;
+    SDL_UnlockAudioDevice(wiiu->deviceId);
+    return result;
 }
-
 static void WiiUAudioSystem_setSoundPitch(AudioSystem* audio, int32_t soundOrInstance, float pitch) {
     WiiUAudioSystem* wiiu = (WiiUAudioSystem*) audio;
     if (wiiu->deviceId == 0) return;
@@ -944,19 +1127,29 @@ static void WiiUAudioSystem_setSoundPitch(AudioSystem* audio, int32_t soundOrIns
 
 static float WiiUAudioSystem_getSoundPitch(AudioSystem* audio, int32_t soundOrInstance) {
     WiiUAudioSystem* wiiu = (WiiUAudioSystem*) audio;
+    float result = 1.0f;
+    if (wiiu->deviceId == 0) return result;
+    SDL_LockAudioDevice(wiiu->deviceId);
     if (soundOrInstance >= WIIU_SOUND_INSTANCE_ID_BASE) {
         WiiUSoundInstance* inst = WiiUAudio_findInstanceById(wiiu, soundOrInstance);
-        return inst != NULL ? inst->pitch : 1.0f;
+        if (inst != NULL) result = inst->pitch;
+    } else {
+        repeat(MAX_WIIU_SOUND_INSTANCES, i) {
+            WiiUSoundInstance* inst = &wiiu->instances[i];
+            if (inst->active && inst->soundIndex == soundOrInstance) {
+                result = inst->pitch;
+                break;
+            }
+        }
     }
-    repeat(MAX_WIIU_SOUND_INSTANCES, i) {
-        WiiUSoundInstance* inst = &wiiu->instances[i];
-        if (inst->active && inst->soundIndex == soundOrInstance) return inst->pitch;
-    }
-    return 1.0f;
+    SDL_UnlockAudioDevice(wiiu->deviceId);
+    return result;
 }
-
 static float WiiUAudioSystem_getTrackPosition(AudioSystem* audio, int32_t soundOrInstance) {
     WiiUAudioSystem* wiiu = (WiiUAudioSystem*) audio;
+    if (wiiu->deviceId == 0) return 0.0f;
+    float result = 0.0f;
+    SDL_LockAudioDevice(wiiu->deviceId);
     WiiUSoundInstance* inst = NULL;
     if (soundOrInstance >= WIIU_SOUND_INSTANCE_ID_BASE) {
         inst = WiiUAudio_findInstanceById(wiiu, soundOrInstance);
@@ -969,9 +1162,10 @@ static float WiiUAudioSystem_getTrackPosition(AudioSystem* audio, int32_t soundO
         }
     }
     if (inst != NULL && inst->decoded != NULL && inst->decoded->sampleRate > 0 && inst->decoded->channels > 0) {
-        return (float) inst->position / (float) inst->decoded->sampleRate;
+        result = (float) inst->position / (float) inst->decoded->sampleRate;
     }
-    return 0.0f;
+    SDL_UnlockAudioDevice(wiiu->deviceId);
+    return result;
 }
 
 static void WiiUAudioSystem_setTrackPosition(AudioSystem* audio, int32_t soundOrInstance, float positionSeconds) {
@@ -1000,7 +1194,9 @@ static void WiiUAudioSystem_setTrackPosition(AudioSystem* audio, int32_t soundOr
 
 static void WiiUAudioSystem_setMasterGain(AudioSystem* audio, float gain) {
     WiiUAudioSystem* wiiu = (WiiUAudioSystem*) audio;
+    if (wiiu->deviceId != 0) SDL_LockAudioDevice(wiiu->deviceId);
     wiiu->masterGain = gain;
+    if (wiiu->deviceId != 0) SDL_UnlockAudioDevice(wiiu->deviceId);
 }
 
 static void WiiUAudioSystem_setChannelCount(AudioSystem* audio, int32_t count) {

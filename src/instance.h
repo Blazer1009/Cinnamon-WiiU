@@ -64,14 +64,17 @@ static inline RValue Instance_getSelfVar(Instance* inst, int32_t varID) {
 
 // Set a self variable by varID. Frees the old value if present, makes an owning string copy if needed.
 static inline void Instance_setSelfVar(Instance* inst, int32_t varID, RValue val) {
-    ptrdiff_t idx = hmgeti(inst->selfVars, varID);
-    if (idx >= 0) {
-        RValue_free(&inst->selfVars[idx].value);
-    }
+    // Copy before freeing the old value: val may point into the slot being overwritten.
     if (val.type == RVALUE_STRING && val.string != nullptr) {
         val = RValue_makeOwnedString(safeStrdup(val.string));
     }
-    hmput(inst->selfVars, varID, val);
+    ptrdiff_t idx = hmlenu(inst->selfVars) ? hmgeti(inst->selfVars, varID) : -1;
+    if (idx >= 0) {
+        RValue_free(&inst->selfVars[idx].value);
+        inst->selfVars[idx].value = val;
+    } else {
+        hmput(inst->selfVars, varID, val);
+    }
 }
 
 // Recompute speed/direction from hspeed/vspeed (called when hspeed or vspeed is set)

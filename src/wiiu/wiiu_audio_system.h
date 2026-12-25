@@ -57,6 +57,8 @@ typedef struct {
     SDL_AudioDeviceID deviceId;
     SDL_AudioSpec audioSpec;
     uint32_t debugUpdateCounter;
+    uint32_t streamFaults;
+    uint32_t streamBudgetHits;
     bool* loadedGroups;
     float* mixBuffer;
     uint32_t mixBufferSamples;
