@@ -1,3 +1,57 @@
+# Cinnamon-WiiU
+
+An **unofficial Wii U maintenance fork** of Cinnamon v1.3, focusing on stability, performance and GameMaker runner compatibility.
+
+**Current development build:** v1.3.1 RC2 (Beta 25).
+
+This is an independent maintenance effort for the legacy Wii U codebase, not an official Project Sunshine Native or UNDERTALE release.
+
+- [Original Cinnamon repository](https://github.com/Project-Sunshine-Native/older-cinnamon)
+- [Upstream v1.3 base commit](https://github.com/Project-Sunshine-Native/older-cinnamon/commit/552d76528183b124f504988ab7c883b0d5dc4877)
+- [Current upstream project](https://github.com/Project-Sunshine-Native/cinnamon-runner)
+- [Changes and known issues](CHANGELOG.md)
+- [Releases](https://github.com/Blazer1009/Cinnamon-WiiU/releases)
+
+## What's improved
+
+- VM memory ownership and performance improvements.
+- Snowdin room 57: reported performance increased from approximately 20 FPS to 27.22 FPS.
+- Corrected repeating water-entry sound in Waterfall.
+- Corrected the Mad Dummy game-over reload softlock.
+- Audio synchronization, renderer improvements and modern devkitPro build compatibility.
+
+These results are based on physical Wii U testing. Intermittent hard freezes are not conclusively resolved, and the full game has not been regression-tested.
+
+## Wii U build
+
+The tested workflow uses Docker with the devkitPro PowerPC toolchain, GCC 16.2.0 and CMake. From the root of this branch, run:
+
+```sh
+docker run --rm -it -v "$PWD:/project" -w /project devkitpro/devkitppc:latest bash
+```
+
+Inside the container:
+
+```sh
+mkdir -p resources/wiiu/content
+cmake -S . -B build/wiiu -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/WiiU.cmake" -DCMAKE_BUILD_TYPE=Release
+cmake --build build/wiiu -j4
+```
+
+The tested configuration produced `build/wiiu/undertale.wuhb` and `build/wiiu/undertale.elf`. Keep the matching ELF for diagnostics. The Docker `latest` tag can change over time; these instructions describe the configuration used during RC2 testing.
+
+## Game files and credits
+
+Cinnamon is a runner, not a copy of UNDERTALE. Users must provide their own lawfully obtained compatible game files. Game files and proprietary music or art are not included as release downloads.
+
+The original Cinnamon project and its contributors retain their credits. This maintenance fork is developed and hardware-tested by Blazer1009 with AI-assisted development using ChatGPT and Claude. UNDERTALE is by Toby Fox.
+
+The v1.3 base uses the GNU General Public License version 3; see [LICENSE](LICENSE). Modifications in this release candidate are documented in [CHANGELOG.md](CHANGELOG.md), dated 2026-12-24.
+
+---
+
+## Original upstream README
+
 <h1 align="center">Cinnamon</h1>
 
 <p align="center">
