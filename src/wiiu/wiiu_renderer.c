@@ -22,6 +22,7 @@
 #include <gx2r/surface.h>
 #include <coreinit/memdefaultheap.h>
 #include <coreinit/time.h>
+#include <coreinit/cache.h>
 
 #include <math.h>
 #include <limits.h>
@@ -537,6 +538,9 @@ static void WiiURenderer_flushVerticesWithTexture(WiiURenderer* renderer, uint32
 static void WiiURenderer_flushVertices(WiiURenderer* renderer, uint32_t vertexCount, int32_t texturePageId) {
     if (vertexCount == 0 || texturePageId < -1) return;
 
+    if (texturePageId >= 0 && ((uint32_t) texturePageId >= renderer->texturePageCount ||
+            !renderer->texturePages[texturePageId].ready)) return;
+
     GX2Texture* texture = texturePageId < 0
         ? &renderer->whiteTexture.texture
         : &renderer->texturePages[texturePageId].texture;
@@ -900,6 +904,11 @@ static bool WiiURenderer_initShaderPipeline(WiiURenderer* renderer) {
     return true;
 }
 
+#define DYNAMIC_TPAG_OFFSET_BASE 0xD0000000u
+#define MAX_DYNAMIC_SPRITES 256u
+#define MAX_DYNAMIC_SPRITE_BYTES (32u * 1024u * 1024u)
+#define MAX_DYNAMIC_SPRITE_SIZE 2048
+
 static void WiiURenderer_init(Renderer* base, DataWin* dataWin) {
     WiiURenderer_bootLog("wiiu_renderer: init begin");
     WiiURenderer* renderer = (WiiURenderer*) base;
@@ -917,6 +926,15 @@ static void WiiURenderer_init(Renderer* base, DataWin* dataWin) {
     renderer->clearB = 0;
 
     WiiURenderer_loadTexturePages(renderer, dataWin);
+    renderer->originalTexturePageCount = renderer->texturePageCount;
+    renderer->originalTpagCount = dataWin->tpag.count;
+    renderer->originalSpriteCount = dataWin->sprt.count;
+    // Reserve every dynamic slot now so that creating a sprite never moves these
+    // arrays while the runner holds a pointer into them.
+    dataWin->tpag.items = safeRealloc(dataWin->tpag.items,
+        (size_t) (dataWin->tpag.count + MAX_DYNAMIC_SPRITES) * sizeof(TexturePageItem));
+    dataWin->sprt.sprites = safeRealloc(dataWin->sprt.sprites,
+        (size_t) (dataWin->sprt.count + MAX_DYNAMIC_SPRITES) * sizeof(Sprite));
     WiiURenderer_bootLog("wiiu_renderer: gpu path ready");
     WiiURenderer_bootLog("wiiu_renderer: beta10 synchronized scene batches restored");
     WiiURenderer_bootLog("wiiu_renderer: init end");
@@ -926,6 +944,7 @@ static void WiiURenderer_destroy(Renderer* base) {
     WiiURenderer* renderer = (WiiURenderer*) base;
 
     WiiURenderer_freeTexturePages(renderer);
+    WiiURenderer_gpuFree(renderer->captureStaging.surface.image);
     WiiURenderer_destroyRenderTarget(&renderer->sceneTarget);
     WiiURenderer_destroyVertexBuffer(renderer);
     if (renderer->shaderReady) {
@@ -957,6 +976,8 @@ static void WiiURenderer_beginFrame(Renderer* base, int32_t gameW, int32_t gameH
     renderer->commandCount = 0;
     renderer->batchVertexCount = 0;
     renderer->queuedQuadCount = 0;
+    renderer->frameActive = true;
+    renderer->sceneCleared = false;
     if (renderer->commandCapacity > 2048 && renderer->commands != NULL) {
         renderer->commandCapacity = 2048;
         renderer->commands = safeRealloc(renderer->commands, (size_t) renderer->commandCapacity * sizeof(WiiUQuadCommand));
@@ -981,6 +1002,30 @@ static void WiiURenderer_beginView(Renderer* base, int32_t viewX, int32_t viewY,
 
 static void WiiURenderer_endView(Renderer* base) {
     (void) base;
+}
+
+static void WiiURenderer_clearScene(WiiURenderer* renderer) {
+    GX2ClearColor(
+        &renderer->sceneTarget.colorBuffer,
+        (float) renderer->clearR / 255.0f,
+        (float) renderer->clearG / 255.0f,
+        (float) renderer->clearB / 255.0f,
+        1.0f
+    );
+}
+
+// Renders everything queued so far into the scene target and waits for the GPU.
+// Later draws in the same frame go on top of it.
+static void WiiURenderer_flushScene(WiiURenderer* renderer) {
+    if (!renderer->frameActive || !renderer->shaderReady || !renderer->sceneTarget.ready) return;
+
+    GX2ContextState* context = WHBGfxGetTVContextState();
+    if (!renderer->sceneCleared) WiiURenderer_clearScene(renderer);
+    if (context != NULL) GX2SetContextState(context);
+    GX2SetColorBuffer(&renderer->sceneTarget.colorBuffer, GX2_RENDER_TARGET_0);
+    WiiURenderer_renderCommandsToSceneTarget(renderer);  // includes the GPU wait
+    renderer->commandCount = 0;
+    renderer->sceneCleared = true;
 }
 
 static void WiiURenderer_endFrame(Renderer* base) {
@@ -1091,13 +1136,8 @@ static void WiiURenderer_endFrame(Renderer* base) {
         1.0f
     );
     GX2SetScissor(0, 0, renderer->sceneTarget.colorBuffer.surface.width, renderer->sceneTarget.colorBuffer.surface.height);
-    GX2ClearColor(
-        &renderer->sceneTarget.colorBuffer,
-        (float) renderer->clearR / 255.0f,
-        (float) renderer->clearG / 255.0f,
-        (float) renderer->clearB / 255.0f,
-        1.0f
-    );
+    // A mid-frame capture may already have cleared and drawn part of the scene.
+    if (!renderer->sceneCleared) WiiURenderer_clearScene(renderer);
     if (tvContext != NULL) {
         GX2SetContextState(tvContext);
     }
@@ -1188,6 +1228,7 @@ static void WiiURenderer_endFrame(Renderer* base) {
     }
 
     renderer->debugFrameIndex++;
+    renderer->frameActive = false;
 }
 
 static void WiiURenderer_drawSprite(Renderer* base, int32_t tpagIndex, float x, float y, float originX, float originY, float xscale, float yscale, float angleDeg, uint32_t color, float alpha) {
@@ -1462,23 +1503,234 @@ static void WiiURenderer_onRoomEnd(Renderer* base) {
     (void) base;
 }
 
-static int32_t WiiURenderer_createSpriteFromSurface(Renderer* base, int32_t x, int32_t y, int32_t w, int32_t h, bool removeback, bool smooth, int32_t xorig, int32_t yorig) {
-    (void) removeback;
-    (void) x;
-    (void) y;
-    (void) w;
-    (void) h;
-    (void) smooth;
-    (void) xorig;
-    (void) yorig;
-    (void) base;
-    WiiURenderer_bootLog("wiiu_renderer: createSpriteFromSurface unsupported on gpu path");
+// ===[ Sprites created from the application surface ]===
+
+// Like initLinearTexture, but a failed allocation returns false instead of aborting.
+static bool WiiURenderer_tryInitTexture(GX2Texture* texture, uint32_t width, uint32_t height) {
+    memset(texture, 0, sizeof(*texture));
+    texture->surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+    texture->surface.width = width;
+    texture->surface.height = height;
+    texture->surface.depth = 1;
+    texture->surface.mipLevels = 1;
+    texture->surface.format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
+    texture->surface.aa = GX2_AA_MODE1X;
+    texture->surface.use = GX2_SURFACE_USE_TEXTURE;
+    texture->surface.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
+    GX2CalcSurfaceSizeAndAlignment(&texture->surface);
+    texture->surface.image = MEMAllocFromDefaultHeapEx(texture->surface.imageSize, (int32_t) texture->surface.alignment);
+    if (texture->surface.image == NULL) {
+        WiiUDiag_allocFailure("sprite capture", texture->surface.imageSize);
+        return false;
+    }
+    memset(texture->surface.image, 0, texture->surface.imageSize);
+    texture->viewNumMips = 1;
+    texture->viewNumSlices = 1;
+    texture->compMap = GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_A);
+    GX2InitTextureRegs(texture);
+    return true;
+}
+
+// Copies the tiled scene target into a CPU-readable linear surface.
+static bool WiiURenderer_readScene(WiiURenderer* renderer) {
+    GX2Surface* scene = &renderer->sceneTarget.colorBuffer.surface;
+    GX2Texture* staging = &renderer->captureStaging;
+    if (staging->surface.image == NULL ||
+            staging->surface.width != scene->width || staging->surface.height != scene->height) {
+        WiiURenderer_gpuFree(staging->surface.image);
+        if (!WiiURenderer_tryInitTexture(staging, scene->width, scene->height)) return false;
+    }
+
+    GX2ContextState* context = WHBGfxGetTVContextState();
+    // No dirty CPU cache lines may be written back over the GPU's copy.
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU, staging->surface.image, staging->surface.imageSize);
+    GX2CopySurface(scene, 0, 0, &staging->surface, 0, 0);
+    if (context != NULL) GX2SetContextState(context);  // the copy changes GPU state
+    WiiURenderer_checkedDrawDone("renderer: surface capture GPU wait");
+    DCInvalidateRange(staging->surface.image, staging->surface.imageSize);
+    return true;
+}
+
+static int32_t WiiURenderer_findPageSlot(WiiURenderer* renderer) {
+    for (uint32_t i = renderer->originalTexturePageCount; i < renderer->texturePageCount; ++i) {
+        if (!renderer->texturePages[i].ready) return (int32_t) i;
+    }
+    if (renderer->texturePageCount >= INT16_MAX) return -1;
+    uint32_t index = renderer->texturePageCount;
+    renderer->texturePages = safeRealloc(renderer->texturePages, (size_t) (index + 1) * sizeof(WiiUTexturePage));
+    memset(&renderer->texturePages[index], 0, sizeof(WiiUTexturePage));
+    renderer->texturePageCount = index + 1;
+    return (int32_t) index;
+}
+
+static uint32_t WiiURenderer_findTpagSlot(WiiURenderer* renderer, DataWin* dw) {
+    for (uint32_t i = renderer->originalTpagCount; i < dw->tpag.count; ++i) {
+        if (dw->tpag.items[i].texturePageId == -1) return i;
+    }
+    uint32_t index = dw->tpag.count;
+    memset(&dw->tpag.items[index], 0, sizeof(TexturePageItem));
+    dw->tpag.items[index].texturePageId = -1;
+    dw->tpag.count = index + 1;
+    return index;
+}
+
+static uint32_t WiiURenderer_findSpriteSlot(WiiURenderer* renderer, DataWin* dw) {
+    for (uint32_t i = renderer->originalSpriteCount; i < dw->sprt.count; ++i) {
+        if (dw->sprt.sprites[i].textureCount == 0) return i;
+    }
+    uint32_t index = dw->sprt.count;
+    memset(&dw->sprt.sprites[index], 0, sizeof(Sprite));
+    dw->sprt.count = index + 1;
+    return index;
+}
+
+static int32_t WiiURenderer_captureFailed(const char* reason) {
+    static uint32_t reported;
+    if (reported < 8) {
+        char line[128];
+        snprintf(line, sizeof(line), "wiiu_capture: failed: %s", reason);
+        WiiURenderer_bootLog(line);
+        reported++;
+    }
     return -1;
 }
 
+static int32_t WiiURenderer_createSpriteFromSurface(Renderer* base, int32_t x, int32_t y, int32_t w, int32_t h, bool removeback, bool smooth, int32_t xorig, int32_t yorig) {
+    (void) smooth;  // GameMaker's edge smoothing is not implemented (the GL runner also samples without it here)
+    WiiURenderer* renderer = (WiiURenderer*) base;
+    DataWin* dw = base->dataWin;
+
+    if (w <= 0 || h <= 0 || w > MAX_DYNAMIC_SPRITE_SIZE || h > MAX_DYNAMIC_SPRITE_SIZE)
+        return WiiURenderer_captureFailed("bad size");
+    if (!renderer->sceneTarget.ready) return WiiURenderer_captureFailed("no scene target");
+    // A game that never calls sprite_delete must not exhaust memory.
+    if (renderer->dynamicSpriteCount >= MAX_DYNAMIC_SPRITES) return WiiURenderer_captureFailed("sprite limit");
+
+    WiiUTexturePage page = { 0 };
+    if (!WiiURenderer_tryInitTexture(&page.texture, (uint32_t) w, (uint32_t) h))
+        return WiiURenderer_captureFailed("out of memory");
+    uint32_t bytes = page.texture.surface.imageSize;
+    if (bytes > MAX_DYNAMIC_SPRITE_BYTES - renderer->dynamicSpriteBytes) {
+        WiiURenderer_destroyTexturePage(&page);
+        return WiiURenderer_captureFailed("memory limit");
+    }
+
+    WiiURenderer_flushScene(renderer);
+    if (!WiiURenderer_readScene(renderer)) {
+        WiiURenderer_destroyTexturePage(&page);
+        return WiiURenderer_captureFailed("could not read the surface");
+    }
+    int32_t pageId = WiiURenderer_findPageSlot(renderer);
+    if (pageId < 0) {
+        WiiURenderer_destroyTexturePage(&page);
+        return WiiURenderer_captureFailed("no texture slot");
+    }
+
+    // Copy the requested rectangle; anything outside the surface stays transparent.
+    const GX2Surface* source = &renderer->captureStaging.surface;
+    const uint8_t* sourcePixels = (const uint8_t*) source->image;
+    uint8_t* pixels = (uint8_t*) page.texture.surface.image;
+    uint32_t pitch = page.texture.surface.pitch;
+    for (int32_t row = 0; row < h; ++row) {
+        int64_t sy = (int64_t) y + row;
+        if (sy < 0 || sy >= (int64_t) source->height) continue;
+        int64_t first = x < 0 ? -(int64_t) x : 0;
+        int64_t end = (int64_t) source->width - x;
+        if (end > w) end = w;
+        if (end <= first) continue;
+        memcpy(pixels + ((size_t) row * pitch + (size_t) first) * 4u,
+               sourcePixels + ((size_t) sy * source->pitch + (size_t) (x + first)) * 4u,
+               (size_t) (end - first) * 4u);
+    }
+
+    if (removeback) {
+        // GameMaker makes every pixel matching the bottom-left one transparent.
+        const uint8_t* corner = pixels + (size_t) (h - 1) * pitch * 4u;
+        uint8_t key[3] = { corner[0], corner[1], corner[2] };
+        for (int32_t row = 0; row < h; ++row) {
+            uint8_t* pixel = pixels + (size_t) row * pitch * 4u;
+            for (int32_t col = 0; col < w; ++col, pixel += 4) {
+                if (memcmp(pixel, key, 3) == 0) pixel[3] = 0;
+            }
+        }
+    }
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, page.texture.surface.image, bytes);
+    page.ready = true;
+    renderer->texturePages[pageId] = page;
+
+    uint32_t tpagIndex = WiiURenderer_findTpagSlot(renderer, dw);
+    TexturePageItem* tpag = &dw->tpag.items[tpagIndex];
+    *tpag = (TexturePageItem) {
+        .sourceWidth = (uint16_t) w, .sourceHeight = (uint16_t) h,
+        .targetWidth = (uint16_t) w, .targetHeight = (uint16_t) h,
+        .boundingWidth = (uint16_t) w, .boundingHeight = (uint16_t) h,
+        .texturePageId = (int16_t) pageId,
+    };
+    uint32_t fakeOffset = DYNAMIC_TPAG_OFFSET_BASE + tpagIndex;
+    hmput(dw->tpagOffsetMap, fakeOffset, (int32_t) tpagIndex);
+
+    uint32_t spriteIndex = WiiURenderer_findSpriteSlot(renderer, dw);
+    Sprite* sprite = &dw->sprt.sprites[spriteIndex];
+    sprite->name = "dynamic_sprite";
+    sprite->width = (uint32_t) w;
+    sprite->height = (uint32_t) h;
+    sprite->marginRight = w - 1;
+    sprite->marginBottom = h - 1;
+    sprite->originX = xorig;
+    sprite->originY = yorig;
+    sprite->textureCount = 1;
+    sprite->textureOffsets = safeMalloc(sizeof(uint32_t));
+    sprite->textureOffsets[0] = fakeOffset;
+
+    renderer->dynamicSpriteCount++;
+    renderer->dynamicSpriteBytes += bytes;
+
+    static uint32_t created;
+    if (created < 16 || created % 100 == 0) {
+        char line[160];
+        snprintf(line, sizeof(line), "wiiu_capture: sprite=%u rect=%d,%d %dx%d live=%u bytes=%u",
+            (unsigned) spriteIndex, (int) x, (int) y, (int) w, (int) h,
+            (unsigned) renderer->dynamicSpriteCount, (unsigned) renderer->dynamicSpriteBytes);
+        WiiURenderer_bootLog(line);
+    }
+    created++;
+    return (int32_t) spriteIndex;
+}
+
 static void WiiURenderer_deleteSprite(Renderer* base, int32_t spriteIndex) {
-    (void) base;
-    (void) spriteIndex;
+    WiiURenderer* renderer = (WiiURenderer*) base;
+    DataWin* dw = base->dataWin;
+
+    // Only captured sprites can be deleted, never ones from data.win.
+    if (spriteIndex < 0 || (uint32_t) spriteIndex >= dw->sprt.count ||
+            (uint32_t) spriteIndex < renderer->originalSpriteCount) return;
+    Sprite* sprite = &dw->sprt.sprites[spriteIndex];
+    if (sprite->textureCount == 0) return;
+
+    uint32_t offset = sprite->textureOffsets[0];
+    int32_t tpagIndex = DataWin_resolveTPAG(dw, offset);
+    if (tpagIndex >= 0) {
+        TexturePageItem* tpag = &dw->tpag.items[tpagIndex];
+        int32_t pageId = tpag->texturePageId;
+        if (pageId >= (int32_t) renderer->originalTexturePageCount &&
+                (uint32_t) pageId < renderer->texturePageCount) {
+            // Draw anything still queued with this texture before freeing it.
+            // (Every submitted batch has already been waited for.)
+            for (uint32_t i = 0; renderer->frameActive && i < renderer->commandCount; ++i) {
+                if (renderer->commands[i].texturePageId == pageId) {
+                    WiiURenderer_flushScene(renderer);
+                    break;
+                }
+            }
+            renderer->dynamicSpriteBytes -= renderer->texturePages[pageId].texture.surface.imageSize;
+            renderer->dynamicSpriteCount--;
+            WiiURenderer_destroyTexturePage(&renderer->texturePages[pageId]);
+        }
+        tpag->texturePageId = -1;
+    }
+    hmdel(dw->tpagOffsetMap, offset);
+    free(sprite->textureOffsets);
+    memset(sprite, 0, sizeof(*sprite));
 }
 
 static RendererVtable WiiURendererVtable = {

@@ -53,6 +53,47 @@ static void bootLog(const char* message);
 static uint32_t gDiagLogStarted;
 static uint32_t gDiagLogFinished;
 
+// During gameplay, log lines stay in memory: a write() or fsync() to the SD
+// card hung the main thread once. They reach bootlog.txt on a clean exit or
+// from the crash handler.
+#define LOG_RING_LINES 1024u
+#define LOG_RING_WIDTH 1024u
+static char gLogRing[LOG_RING_LINES][LOG_RING_WIDTH];
+static uint32_t gLogRingCount;
+static uint32_t gLogBuffered;
+
+static size_t logLineLength(const char* text) {
+    size_t length = 0;
+    while (length < LOG_RING_WIDTH - 1 && text[length] != '\0') ++length;
+    return length;
+}
+
+static void logRingAdd(const char* message) {
+    uint32_t n = __atomic_fetch_add(&gLogRingCount, 1, __ATOMIC_ACQ_REL);
+    char* slot = gLogRing[n % LOG_RING_LINES];
+    size_t length = logLineLength(message);
+    memcpy(slot, message, length);
+    slot[length] = '\0';
+}
+
+// Writes the buffered lines to bootlog.txt, oldest first, and empties the buffer.
+static void logRingFlush(void) {
+    uint32_t count = __atomic_exchange_n(&gLogRingCount, 0, __ATOMIC_ACQ_REL);
+    if (gBootLogFd < 0 || count == 0) return;
+
+    uint32_t first = count > LOG_RING_LINES ? count - LOG_RING_LINES : 0;
+    char header[96];
+    int length = snprintf(header, sizeof(header),
+        "wiiu_log: buffered lines follow, %u older lines dropped\n", (unsigned) first);
+    write(gBootLogFd, header, (size_t) length);
+    for (uint32_t i = first; i < count; ++i) {
+        const char* slot = gLogRing[i % LOG_RING_LINES];
+        write(gBootLogFd, slot, logLineLength(slot));
+        write(gBootLogFd, "\n", 1);
+    }
+    fsync(gBootLogFd);
+}
+
 // Debug-only progress counters. The audio callback never writes to disk.
 static uint32_t gDiagFrame;
 static int32_t gDiagRoom = -1;
@@ -61,6 +102,8 @@ static uint32_t gDiagAudioFinished;
 static uint32_t gDiagStop;
 static const char* gDiagStage = "startup";
 static const char* gDiagAudioStage = "idle";
+static int32_t gDiagDecodeSound = -1;
+static uint32_t gDiagDecodeOffset, gDiagDecodeSize;
 static int32_t gDiagLastEvent = -1;
 static uint32_t gDiagLastInstance;
 static uint32_t gDiagLastMemoryFrame;
@@ -87,6 +130,53 @@ void WiiUDiag_gpuWaitEnd(bool success) {
     __atomic_add_fetch(&gDiagGpuWaitEnded, 1, __ATOMIC_RELEASE);
 }
 
+// File operations. "save" is a write of game data; the counters are separate
+// so a hang inside a save is unambiguous.
+static uint32_t gDiagSaveStarted, gDiagSaveEnded, gDiagFsStarted, gDiagFsEnded;
+static const char* gDiagFsOp = "none";
+static const char* gDiagFsStepName = "";
+static char gDiagFsPath[40];
+static OSThread* gDiagMainThread;
+extern volatile uint32_t gVMDiagProgress, gVMDiagOffset, gVMDiagDepth;
+extern const char* volatile gVMDiagBuiltin;
+
+void WiiUDiag_fsBegin(const char* op, const char* path) {
+    snprintf(gDiagFsPath, sizeof(gDiagFsPath), "%s", path != NULL ? path : "");
+    __atomic_store_n(&gDiagFsOp, op, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDiagFsStepName, "start", __ATOMIC_RELEASE);
+    __atomic_add_fetch(strcmp(op, "save") == 0 ? &gDiagSaveStarted : &gDiagFsStarted, 1, __ATOMIC_RELEASE);
+}
+
+void WiiUDiag_fsStep(const char* step) {
+    __atomic_store_n(&gDiagFsStepName, step, __ATOMIC_RELEASE);
+}
+
+void WiiUDiag_fsEnd(void) {
+    const char* op = __atomic_load_n(&gDiagFsOp, __ATOMIC_ACQUIRE);
+    __atomic_add_fetch(strcmp(op, "save") == 0 ? &gDiagSaveEnded : &gDiagFsEnded, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDiagFsStepName, "done", __ATOMIC_RELEASE);
+}
+
+// Return addresses on the main thread's stack, for addr2line with the .elf.
+// Only reads inside that thread's own stack. Exact if the thread is waiting,
+// possibly out of date if it is running.
+static void diagStackTrace(const OSThread* thread, uint32_t out[8]) {
+    memset(out, 0, 8 * sizeof(out[0]));
+    if (thread == NULL) return;
+    uintptr_t high = (uintptr_t) thread->stackStart, low = (uintptr_t) thread->stackEnd;
+    uintptr_t sp = thread->context.gpr[1];
+    out[0] = thread->context.srr0;
+    out[1] = thread->context.lr;
+    if (sp == 0 || low == 0 || high <= low + 8) return;
+    for (int i = 2; i < 8; ++i) {
+        if ((sp & 3) != 0 || sp < low || sp >= high - 8) return;
+        uintptr_t next = *(const uint32_t*) sp;
+        if (next <= sp || next >= high - 8 || (next & 3) != 0) return;
+        out[i] = *(const uint32_t*) (next + 4);
+        sp = next;
+    }
+}
+
 // Last event started, not necessarily currently executing (nested events included).
 void WiiUDiag_event(int32_t code, uint32_t instance) {
     __atomic_store_n(&gDiagLastInstance, instance, __ATOMIC_RELAXED);
@@ -95,6 +185,12 @@ void WiiUDiag_event(int32_t code, uint32_t instance) {
 
 void WiiUDiag_audioStage(const char* stage) {
     __atomic_store_n(&gDiagAudioStage, stage, __ATOMIC_RELEASE);
+}
+
+void WiiUDiag_audioDecode(int32_t soundIndex, uint32_t offset, uint32_t size) {
+    __atomic_store_n(&gDiagDecodeSound, soundIndex, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDiagDecodeOffset, offset, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDiagDecodeSize, size, __ATOMIC_RELAXED);
 }
 
 void WiiUDiag_stage(const char* stage) {
@@ -117,11 +213,40 @@ void WiiUDiag_audioFinish(void) {
     __atomic_add_fetch(&gDiagAudioFinished, 1, __ATOMIC_RELAXED);
 }
 
+// Saves the freeze report and the buffered log to freeze.txt. This runs on its
+// own thread so that a hung SD card cannot stop the watchdog showing its screen.
+static char gFreezePath[512];
+static OSThread gReportThread;
+static uint8_t gReportStack[32 * 1024] __attribute__((aligned(16)));
+static uint32_t gReportDone;
+
+static int freezeReportMain(int argc, void* argv) {
+    (void) argc;
+    const char* report = (const char*) argv;
+    int fd = open(gFreezePath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd >= 0) {
+        write(fd, report, strlen(report));
+        fsync(fd);  // the report is safe before the longer log is written
+        uint32_t count = __atomic_load_n(&gLogRingCount, __ATOMIC_ACQUIRE);
+        uint32_t first = count > LOG_RING_LINES ? count - LOG_RING_LINES : 0;
+        for (uint32_t i = first; i < count; ++i) {
+            const char* slot = gLogRing[i % LOG_RING_LINES];
+            write(fd, slot, logLineLength(slot));
+            write(fd, "\n", 1);
+        }
+        fsync(fd);
+        close(fd);
+    }
+    __atomic_store_n(&gReportDone, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
 static int diagWorkerMain(int argc, void* argv) {
     (void) argc;
     (void) argv;
     uint32_t previous = __atomic_load_n(&gDiagFrame, __ATOMIC_ACQUIRE);
     unsigned stalled = 0;
+    uint32_t vmAtStall = 0, audioAtStall = 0;
     while (!__atomic_load_n(&gDiagStop, __ATOMIC_ACQUIRE)) {
         OSSleepTicks(OSMicrosecondsToTicks(250000));
         if (__atomic_load_n(&gDiagStop, __ATOMIC_ACQUIRE)) break;
@@ -138,7 +263,11 @@ static int diagWorkerMain(int argc, void* argv) {
             stalled = 0;
             continue;
         }
-        if (++stalled != 40) continue;  // 40 x 250 ms = 10 s
+        if (++stalled == 4) {  // baseline one second into the stall
+            vmAtStall = gVMDiagProgress;
+            audioAtStall = __atomic_load_n(&gDiagAudioEntered, __ATOMIC_RELAXED);
+        }
+        if (stalled != 40) continue;  // 40 x 250 ms = 10 s
         const char* stage = __atomic_load_n(&gDiagStage, __ATOMIC_ACQUIRE);
         int room = __atomic_load_n(&gDiagRoom, __ATOMIC_RELAXED);
         unsigned started = __atomic_load_n(&gDiagAudioEntered, __ATOMIC_RELAXED);
@@ -147,27 +276,67 @@ static int diagWorkerMain(int argc, void* argv) {
         const char* audioStage = __atomic_load_n(&gDiagAudioStage, __ATOMIC_ACQUIRE);
         int32_t lastEvent = __atomic_load_n(&gDiagLastEvent, __ATOMIC_ACQUIRE);
         uint32_t lastInstance = __atomic_load_n(&gDiagLastInstance, __ATOMIC_RELAXED);
-        uint32_t lastMemory = __atomic_load_n(&gDiagLastMemoryFrame, __ATOMIC_ACQUIRE);
-        static char line[768];  // OSFatal needs it to stay valid
-        snprintf(line, sizeof(line),
-            "CINNAMON FROZE - photograph this screen,\n"
-            "then hold POWER.\n\n"
-            "frame=%u room=%d\nstage=%s\n"
-            "audio_enter=%u audio_exit=%u\naudio_stage=%s\n"
-            "last_event=%d last_instance=%u\nlast_mem_frame=%u\n"
-            "gpu_wait start=%u end=%u fail=%u\n"
-            "alloc_fail=%u %s %u\n"
-            "log_write start=%u end=%u\n",
-            (unsigned) frame, room, stage, started, finished, audioStage,
-            lastEvent, (unsigned) lastInstance, (unsigned) lastMemory,
+        const char* builtin = gVMDiagBuiltin;
+        uint32_t stack[8];
+        diagStackTrace(gDiagMainThread, stack);
+        static char line[1280];  // OSFatal needs it to stay valid
+        int used = snprintf(line, sizeof(line),
+            "CINNAMON FROZE - photograph this, then hold POWER.\n"
+            "frame=%u room=%d\nstage=%s\n"
+            "event=%d depth=%u inst=%u\n"
+            "builtin=%s\n"
+            "vm_moved=%u loop_at=0x%x\n"
+            "audio=%u/%u moved=%u %s\n"
+            "save start=%u end=%u  file start=%u end=%u\n"
+            "file_op=%s %s %s\n"
+            "gpu=%u/%u fail=%u alloc_fail=%u log=%u/%u\n"
+            "main_state=%u  decode snd=%d at %u/%u\n"
+            "stack %08x %08x %08x %08x\n"
+            "      %08x %08x %08x %08x\n",
+            (unsigned) frame, room, stage,
+            (int) lastEvent, (unsigned) gVMDiagDepth, (unsigned) lastInstance,
+            builtin != NULL ? builtin : "none",
+            (unsigned) (gVMDiagProgress - vmAtStall), (unsigned) gVMDiagOffset,
+            started, finished, (unsigned) (started - audioAtStall), audioStage,
+            (unsigned) __atomic_load_n(&gDiagSaveStarted, __ATOMIC_ACQUIRE),
+            (unsigned) __atomic_load_n(&gDiagSaveEnded, __ATOMIC_ACQUIRE),
+            (unsigned) __atomic_load_n(&gDiagFsStarted, __ATOMIC_ACQUIRE),
+            (unsigned) __atomic_load_n(&gDiagFsEnded, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gDiagFsOp, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gDiagFsStepName, __ATOMIC_ACQUIRE), gDiagFsPath,
             (unsigned) __atomic_load_n(&gDiagGpuWaitStarted, __ATOMIC_RELAXED),
             (unsigned) __atomic_load_n(&gDiagGpuWaitEnded, __ATOMIC_RELAXED),
             (unsigned) __atomic_load_n(&gDiagGpuWaitFailed, __ATOMIC_RELAXED),
             (unsigned) __atomic_load_n(&gDiagAllocFailures, __ATOMIC_ACQUIRE),
-            __atomic_load_n(&gDiagAllocFailureKind, __ATOMIC_RELAXED),
-            (unsigned) __atomic_load_n(&gDiagAllocFailureBytes, __ATOMIC_RELAXED),
             (unsigned) __atomic_load_n(&gDiagLogStarted, __ATOMIC_RELAXED),
-            (unsigned) __atomic_load_n(&gDiagLogFinished, __ATOMIC_RELAXED));
+            (unsigned) __atomic_load_n(&gDiagLogFinished, __ATOMIC_RELAXED),
+            gDiagMainThread != NULL ? (unsigned) gDiagMainThread->state : 0u,
+            (int) __atomic_load_n(&gDiagDecodeSound, __ATOMIC_RELAXED),
+            (unsigned) __atomic_load_n(&gDiagDecodeOffset, __ATOMIC_RELAXED),
+            (unsigned) __atomic_load_n(&gDiagDecodeSize, __ATOMIC_RELAXED),
+            (unsigned) stack[0], (unsigned) stack[1], (unsigned) stack[2], (unsigned) stack[3],
+            (unsigned) stack[4], (unsigned) stack[5], (unsigned) stack[6], (unsigned) stack[7]);
+        // Newest buffered lines about input, state and sound (skips profiling).
+        uint32_t count = __atomic_load_n(&gLogRingCount, __ATOMIC_ACQUIRE);
+        uint32_t picked[2];
+        int found = 0;
+        for (uint32_t back = 1; back <= count && back <= LOG_RING_LINES && found < 2; ++back) {
+            const char* text = gLogRing[(count - back) % LOG_RING_LINES];
+            if (strncmp(text, "wiiu_key", 8) == 0 || strncmp(text, "wiiu_state", 10) == 0 ||
+                    strncmp(text, "wiiu_sound", 10) == 0)
+                picked[found++] = (count - back) % LOG_RING_LINES;
+        }
+        while (found > 0 && used >= 0 && (size_t) used < sizeof(line)) {
+            used += snprintf(line + used, sizeof(line) - (size_t) used,
+                "> %.60s\n", gLogRing[picked[--found]]);
+        }
+        if (gFreezePath[0] != '\0' && OSCreateThread(&gReportThread, freezeReportMain, 0,
+                line, gReportStack + sizeof(gReportStack), sizeof(gReportStack), 8,
+                OS_THREAD_ATTRIB_AFFINITY_ANY)) {
+            OSResumeThread(&gReportThread);
+            for (int i = 0; i < 32 && !__atomic_load_n(&gReportDone, __ATOMIC_ACQUIRE); ++i)
+                OSSleepTicks(OSMicrosecondsToTicks(250000));  // at most 8 s
+        }
         OSFatal(line);
     }
     return 0;
@@ -273,6 +442,7 @@ static void crashLogHandler(const char* message) {
     write(gBootLogFd, message, strlen(message));
     write(gBootLogFd, "\n", 1);
     fsync(gBootLogFd);
+    logRingFlush();  // after the report, so that is on the card first
 }
 
 static void bootLog(const char* message) {
@@ -287,6 +457,11 @@ static void bootLog(const char* message) {
     if (strncmp(message, "wiiu_audio: audo head", 21) == 0) return;
     if (strncmp(message, "wiiu_audio: try path=", 21) == 0) return;
     if (strncmp(message, "wiiu_audio: external decode ok", 30) == 0) return;
+
+    if (__atomic_load_n(&gLogBuffered, __ATOMIC_ACQUIRE)) {
+        logRingAdd(message);
+        return;
+    }
 
     __atomic_add_fetch(&gDiagLogStarted, 1, __ATOMIC_RELAXED);
     write(gBootLogFd, message, strlen(message));
@@ -426,6 +601,8 @@ static void openBootLog(void) {
 
     char logPath[512];
     snprintf(logPath, sizeof(logPath), "%s/wiiu/apps/cinnamon/bootlog.txt", mountPath);
+    snprintf(gFreezePath, sizeof(gFreezePath), "%s/wiiu/apps/cinnamon/freeze.txt", mountPath);
+    remove(gFreezePath);  // so an old report is never mistaken for a new one
     gBootLogFd = open(logPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (gBootLogFd < 0) return;
 
@@ -1168,6 +1345,7 @@ int main(int argc, char* argv[]) {
     bool diagThreadStarted = false;
 
     WHBProcInit();
+    gDiagMainThread = OSGetCurrentThread();
     openBootLog();
     bootLog("stage: after WHBProcInit");
     // main=%p lets the addresses in a crash report be matched to the .elf.
@@ -1310,7 +1488,7 @@ int main(int argc, char* argv[]) {
     if (gBootLogFd >= 0) {
         diagStack = MEMAllocFromDefaultHeapEx(DIAG_STACK_SIZE, 16);
         if (diagStack != NULL && OSCreateThread(&diagThread, diagWorkerMain, 0, NULL,
-                (uint8_t*) diagStack + DIAG_STACK_SIZE, DIAG_STACK_SIZE, 16,
+                (uint8_t*) diagStack + DIAG_STACK_SIZE, DIAG_STACK_SIZE, 8,
                 OS_THREAD_ATTRIB_AFFINITY_ANY)) {
             diagThreadStarted = true;
             OSSetThreadName(&diagThread, "cinnamon-diag");
@@ -1322,6 +1500,9 @@ int main(int argc, char* argv[]) {
     }
 
     bool audioHandlerLogged = false;
+
+    bootLog("stage: beta26 gameplay log buffered in memory");
+    __atomic_store_n(&gLogBuffered, 1, __ATOMIC_RELEASE);
 
     while (WHBProcIsRunning()) {
         if (!audioHandlerLogged) {
@@ -1558,6 +1739,9 @@ shutdown:
         OSJoinThread(&diagThread, &diagResult);
     }
     if (diagStack != NULL) MEMFreeToDefaultHeap(diagStack);
+    // Back to direct writes, so a hang during shutdown still leaves a trail.
+    __atomic_store_n(&gLogBuffered, 0, __ATOMIC_RELEASE);
+    logRingFlush();
     bootLog("shutdown: begin");
 
     if (audio != NULL) {

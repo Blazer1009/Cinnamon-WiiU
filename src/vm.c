@@ -26,6 +26,19 @@ static int32_t builtinVariableId(VMContext* ctx, const Variable* var) {
     return ctx->builtinVariableIds[var - ctx->dataWin->vari.variables];
 }
 
+// Read by the Wii U watchdog to tell a GML loop from a stuck native call.
+volatile uint32_t gVMDiagProgress;      // backward jumps + built-in calls
+volatile uint32_t gVMDiagOffset;        // bytecode offset of the last backward jump
+volatile uint32_t gVMDiagDepth;         // events currently executing
+const char* volatile gVMDiagBuiltin;    // built-in running now, or NULL
+
+static inline void diagBackJump(int32_t offset, uint32_t instrAddr) {
+    if (offset < 0) {
+        gVMDiagOffset = instrAddr;
+        gVMDiagProgress++;
+    }
+}
+
 #ifdef __WIIU__
 #include <coreinit/time.h>
 
@@ -1680,6 +1693,7 @@ static void handleDup(VMContext* ctx, uint32_t instr) {
 
 static void handleBranch(VMContext* ctx, uint32_t instr, uint32_t instrAddr) {
     int32_t offset = instrJumpOffset(instr);
+    diagBackJump(offset, instrAddr);
     ctx->ip = instrAddr + offset;
 }
 
@@ -1689,6 +1703,7 @@ static void handleBranchTrue(VMContext* ctx, uint32_t instr, uint32_t instrAddr)
     RValue_free(&val);
     if (condition) {
         int32_t offset = instrJumpOffset(instr);
+        diagBackJump(offset, instrAddr);
         ctx->ip = instrAddr + offset;
     }
 }
@@ -1699,6 +1714,7 @@ static void handleBranchFalse(VMContext* ctx, uint32_t instr, uint32_t instrAddr
     RValue_free(&val);
     if (!condition) {
         int32_t offset = instrJumpOffset(instr);
+        diagBackJump(offset, instrAddr);
         ctx->ip = instrAddr + offset;
     }
 }
@@ -1759,7 +1775,11 @@ static void handleCall(VMContext* ctx, uint32_t instr, const uint8_t* extraData)
         if (profileBuiltin) detail.active = NULL;
         OSTime started = timed ? OSGetTime() : 0;
 #endif
+        const char* outerBuiltin = gVMDiagBuiltin;
+        gVMDiagBuiltin = funcName;
+        gVMDiagProgress++;
         RValue result = builtin(ctx, args, argCount);
+        gVMDiagBuiltin = outerBuiltin;
 #ifdef __WIIU__
         if (timed) {
             stat->ticks += (uint64_t)(OSGetTime() - started);

@@ -42,6 +42,8 @@ typedef struct {
     float* streamMixBuffer;
     uint32_t streamMixFrames;
     uint32_t streamMixCapacity;
+    uint8_t* streamFileData;  // the whole encoded music file; vorbisStream reads from it
+    uint32_t streamFileSize;
 } WiiUSoundInstance;
 
 #define MAX_WIIU_SOUND_INSTANCES 64

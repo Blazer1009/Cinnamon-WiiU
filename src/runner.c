@@ -25,6 +25,7 @@ static void Runner_bootLog(const char* message) {
 #include <coreinit/time.h>
 extern void WiiUDiag_stage(const char* stage);
 extern void WiiUDiag_event(int32_t code, uint32_t instance);
+extern volatile uint32_t gVMDiagDepth;
 #define DIAG_STAGE(s) WiiUDiag_stage(s)
 
 
@@ -242,7 +243,13 @@ static void executeCode(Runner* runner, Instance* instance, int32_t codeId) {
     bool detailEvent = dp.detailArmed && !dp.inEvent && dp.detailCode == codeId && vm->currentEventType == EVENT_DRAW;
     if (detailEvent) { dp.inEvent = true; VM_drawDetailEnter(vm); }
 #endif
+#ifdef __WIIU__
+    gVMDiagDepth++;
+#endif
     RValue result = VM_executeCode(vm, codeId);
+#ifdef __WIIU__
+    gVMDiagDepth--;
+#endif
     RValue_free(&result);
 #ifdef __WIIU__
     if (detailEvent) { VM_drawDetailLeave(); dp.inEvent = false; }

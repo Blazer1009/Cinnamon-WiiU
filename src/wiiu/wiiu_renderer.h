@@ -111,6 +111,16 @@ typedef struct {
     uint32_t perfFlushCount;
     uint32_t perfQuadCount;
     uint32_t debugFrameIndex;
+
+    // Sprites captured from the application surface at run time.
+    bool frameActive;       // between beginFrame and endFrame
+    bool sceneCleared;      // the scene target already holds part of this frame
+    GX2Texture captureStaging;
+    uint32_t originalTexturePageCount;
+    uint32_t originalTpagCount;
+    uint32_t originalSpriteCount;
+    uint32_t dynamicSpriteCount;
+    uint32_t dynamicSpriteBytes;
 } WiiURenderer;
 
 Renderer* WiiURenderer_create(void);

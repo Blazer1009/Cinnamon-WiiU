@@ -3728,6 +3728,14 @@ static RValue builtin_spriteCreateFromSurface(VMContext* ctx, RValue* args, [[ma
     if (runner->renderer == nullptr || runner->renderer->vtable->createSpriteFromSurface == nullptr) return RValue_makeReal(-1);
 
     // surface_id (arg0) is ignored - we always capture from the application surface (FBO)
+#ifdef __WIIU__
+    // Other surfaces are not implemented, so record what the game asked for.
+    static int traced;
+    if (traced < 8) {
+        traced++;
+        VM_traceState(ctx, "capture_surface_id", RValue_toInt32(args[0]));
+    }
+#endif
     int32_t x = RValue_toInt32(args[1]);
     int32_t y = RValue_toInt32(args[2]);
     int32_t w = RValue_toInt32(args[3]);

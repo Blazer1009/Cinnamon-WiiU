@@ -2,7 +2,7 @@
 
 An **unofficial Wii U maintenance fork** of Cinnamon v1.3, focusing on stability, performance and GameMaker runner compatibility.
 
-**Current development build:** v1.3.1 RC2 (Beta 25).
+**Current development build:** v1.3.1 RC3 (Beta 30 + cleanup).
 
 This is an independent maintenance effort for the legacy Wii U codebase, not an official Project Sunshine Native or UNDERTALE release.
 
@@ -18,6 +18,10 @@ This is an independent maintenance effort for the legacy Wii U codebase, not an 
 > Cinnamon-WiiU deliberately remains based on legacy v1.3 to maintain that specific Wii U release. This fork is independent and is not the official successor to Cinnamon.
 
 ## What's improved
+
+- Fixed previously invisible Muffet attacks.
+- Improved music streaming and reduced SD card access during gameplay.
+- Approximately 45 minutes of freeze-free Beta 30 hardware testing.
 
 - VM memory ownership and performance improvements.
 - Snowdin room 57: reported performance increased from approximately 20 FPS to 27.22 FPS.
@@ -51,13 +55,13 @@ Cinnamon is a runner, not a copy of UNDERTALE. Users must provide their own lawf
 
 The original Cinnamon project and its contributors retain their credits. This maintenance fork is developed and hardware-tested by Blazer1009 with AI-assisted development using ChatGPT and Claude. UNDERTALE is by Toby Fox.
 
-The v1.3 base uses the GNU General Public License version 3; see [LICENSE](LICENSE). Modifications in this release candidate are documented in [CHANGELOG.md](CHANGELOG.md), dated 2026-12-24.
+The v1.3 base uses the GNU General Public License version 3; see [LICENSE](LICENSE). Modifications in this release candidate are documented in [CHANGELOG.md](CHANGELOG.md), with dated entries for each release candidate.
 
 ---
 
 ## Original upstream README (v1.3 — historical)
 
-The following is preserved from the [v1.3 source snapshot](https://github.com/Project-Sunshine-Native/older-cinnamon/blob/552d76528183b124f504988ab7c883b0d5dc4877/README.md) for historical context. Its platform status, build instructions and community links may be outdated; use the RC2 instructions above for this fork.
+The following is preserved from the [v1.3 source snapshot](https://github.com/Project-Sunshine-Native/older-cinnamon/blob/552d76528183b124f504988ab7c883b0d5dc4877/README.md) for historical context. Its platform status, build instructions and community links may be outdated; use the build instructions above for this fork.
 
 <h1 align="center">Cinnamon</h1>
 

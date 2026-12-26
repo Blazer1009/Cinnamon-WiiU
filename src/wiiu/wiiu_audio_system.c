@@ -14,6 +14,7 @@
 
 static void WiiUAudio_bootLog(const char* message);
 extern void WiiUDiag_audioStage(const char* stage);
+extern void WiiUDiag_audioDecode(int32_t soundIndex, uint32_t offset, uint32_t size);
 enum { WIIU_STREAM_DECODE_BUDGET = 16, WIIU_STREAM_MAX_FRAMES = 65536 };
 static bool WiiUAudio_decodeSoundData(WiiUAudioSystem* wiiu, const uint8_t* data, size_t dataSize, WiiUDecodedSound* out);
 
@@ -56,6 +57,7 @@ static void WiiUAudio_resetInstance(WiiUSoundInstance* inst) {
     if (inst->vorbisStream != NULL) {
         stb_vorbis_close(inst->vorbisStream);
     }
+    free(inst->streamFileData);  // after the decoder that reads it
     free(inst->streamDecodeBuffer);
     free(inst->streamMixBuffer);
     memset(inst, 0, sizeof(*inst));
@@ -82,14 +84,43 @@ static bool WiiUAudio_ensureStreamMixCapacity(WiiUSoundInstance* inst, uint32_t 
     return true;
 }
 
+// Game thread only. The audio callback holds the device lock while it runs, so it
+// must never wait for the SD card: the whole encoded file is loaded up front.
+static uint8_t* WiiUAudio_readMusicFile(const char* path, uint32_t* outSize) {
+    FILE* file = fopen(path, "rb");
+    if (file == NULL) return NULL;
+    uint8_t* data = NULL;
+    long size = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : -1;
+    if (size > 0 && size <= INT32_MAX && fseek(file, 0, SEEK_SET) == 0) {
+        data = malloc((size_t) size);
+        if (data == NULL) {
+            WiiUDiag_allocFailure("music file", (size_t) size);
+        } else if (fread(data, 1, (size_t) size, file) != (size_t) size) {
+            free(data);
+            data = NULL;
+        }
+    }
+    fclose(file);
+    if (data != NULL) *outSize = (uint32_t) size;
+    return data;
+}
+
 static bool WiiUAudio_tryOpenVorbisStream(WiiUAudioSystem* wiiu, const char* path, WiiUSoundInstance* slot) {
+    uint32_t fileSize = 0;
+    uint8_t* fileData = WiiUAudio_readMusicFile(path, &fileSize);
+    if (fileData == NULL) return false;
+
     int error = 0;
-    stb_vorbis* vorbis = stb_vorbis_open_filename(path, &error, NULL);
-    if (vorbis == NULL) return false;
+    stb_vorbis* vorbis = stb_vorbis_open_memory(fileData, (int) fileSize, &error, NULL);
+    if (vorbis == NULL) {
+        free(fileData);
+        return false;
+    }
 
     stb_vorbis_info info = stb_vorbis_get_info(vorbis);
     if (info.channels <= 0 || info.sample_rate <= 0) {
         stb_vorbis_close(vorbis);
+        free(fileData);
         return false;
     }
 
@@ -103,6 +134,7 @@ static bool WiiUAudio_tryOpenVorbisStream(WiiUAudioSystem* wiiu, const char* pat
     );
     if (stream == NULL) {
         stb_vorbis_close(vorbis);
+        free(fileData);
         return false;
     }
 
@@ -115,6 +147,8 @@ static bool WiiUAudio_tryOpenVorbisStream(WiiUAudioSystem* wiiu, const char* pat
     slot->streamSourceRate = info.sample_rate;
     slot->audioStream = stream;
     slot->vorbisStream = vorbis;
+    slot->streamFileData = fileData;
+    slot->streamFileSize = fileSize;
     slot->streamDecodeBuffer = decodeBuffer;
     slot->streamDecodeFrames = decodeFrames;
     return true;
@@ -170,6 +204,7 @@ static void WiiUAudio_fillMusicStream(WiiUAudioSystem* wiiu, WiiUSoundInstance* 
         }
         if ((uint32_t) available >= neededBytes) return;
         --*budget;
+        WiiUDiag_audioDecode(inst->soundIndex, stb_vorbis_get_file_offset(inst->vorbisStream), inst->streamFileSize);
         WiiUDiag_audioStage("stream decode");
         int decodedFrames = stb_vorbis_get_samples_float_interleaved(
             inst->vorbisStream,
@@ -430,7 +465,7 @@ static void WiiUAudio_callback(void* userdata, Uint8* stream, int len) {
             while (inst->streamMixFrames < wantedFrames) {
                 uint32_t missingFrames = wantedFrames - inst->streamMixFrames;
                 uint32_t missingBytes = missingFrames * channelCount * (uint32_t) sizeof(float);
-                WiiUDiag_audioStage("stream read");  // reads the OGG from SD
+                WiiUDiag_audioStage("stream fill");
                 WiiUAudio_fillMusicStream(wiiu, inst, missingBytes, &budget);
                 WiiUDiag_audioStage("mix");
                 int availBytes = SDL_AudioStreamAvailable(inst->audioStream);
@@ -844,6 +879,7 @@ static void WiiUAudioSystem_update(AudioSystem* audio, float deltaTime) {
         repeat(MAX_WIIU_SOUND_INSTANCES, i) {
             WiiUSoundInstance* inst = &wiiu->instances[i];
             if (inst->active) activeCount++;
+            streamBytes += inst->streamFileSize;
             if (inst->streamDecodeBuffer != NULL) {
                 streamBytes += (uint64_t) inst->streamDecodeFrames * inst->streamSourceChannels * sizeof(float);
             }

@@ -1,5 +1,48 @@
 # Changelog
 
+## v1.3.1 RC3 (Beta 30 + cleanup) — 2026-12-26
+
+Unofficial Wii U maintenance release candidate.
+
+### Fixes and improvements
+
+- Implemented surface-to-sprite creation in the Wii U GX2 renderer.
+- Fixed previously invisible Muffet attacks, including the pet attack.
+- Added dynamic sprite cleanup and resource limits.
+- Replaced file-based music streaming with memory-based Vorbis decoding.
+- Removed SD card music reads from the audio callback.
+- Moved routine gameplay logging into an in-memory buffer.
+- Improved freeze reporting, watchdog diagnostics and stack traces.
+- Removed automatic temporary game script dumps.
+- Retained all previous RC2 fixes.
+
+### Hardware testing
+
+- Approximately 45 minutes of gameplay completed without a hard freeze on physical Wii U hardware using Beta 30.
+- Averaged approximately 29.91 FPS across the retained performance measurements.
+- Zero reported audio streaming faults, decoding budget hits, GPU wait failures or allocation failures in the latest log.
+- Successfully tested Hotland progression, Muffet attack rendering, Mettaton encounters and MTT Resort.
+- Progress reached the CORE.
+- Confirmed automatic script dump generation is disabled in the RC3 cleanup build.
+
+### Known limitations
+
+- Intermittent hard freezes have not been conclusively eliminated.
+- Brief stutters may occur during music loading and room transitions.
+- Remaining CORE encounters and later sections require further testing.
+
+### Credits
+
+Original Cinnamon developers and contributors (Project Sunshine Native).
+Unofficial maintenance and physical Wii U hardware testing by Blazer1009,
+with AI-assisted development using ChatGPT and Claude.
+
+UNDERTALE is by Toby Fox. This project distributes the runner only.
+Users must supply their own lawfully obtained compatible game files.
+The original license and upstream history are retained.
+
+---
+
 ## v1.3.1 RC2 (Beta 25) — 2026-12-24
 
 Unofficial Wii U maintenance release candidate based on upstream Cinnamon v1.3, commit [552d765](https://github.com/Project-Sunshine-Native/older-cinnamon/commit/552d76528183b124f504988ab7c883b0d5dc4877).
